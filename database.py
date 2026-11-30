@@ -5,7 +5,7 @@ import re
 import shutil
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from config import (DB_PATH, ATTACHMENTS_DIR, DEFAULT_TEMPLATE, DEFAULT_TEMPLATE_NAME,
                     DEFAULT_CHECKPOINT, STATUS_NOT_STARTED, STATUS_SCHEDULED, STATUS_IN_PROGRESS,
                     STATUS_FINISHED, DB_BACKUP_DAILY_COPIES)
@@ -73,6 +73,12 @@ def init_db():
                 reminded        INTEGER NOT NULL DEFAULT 0,
                 in_progress     INTEGER NOT NULL DEFAULT 0,
                 started_at      TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS checkpoint_dependencies (
+                checkpoint_id   INTEGER NOT NULL REFERENCES task_checkpoints(id) ON DELETE CASCADE,
+                depends_on_id   INTEGER NOT NULL REFERENCES task_checkpoints(id) ON DELETE CASCADE,
+                PRIMARY KEY (checkpoint_id, depends_on_id)
             );
 
             CREATE TABLE IF NOT EXISTS task_notes (
@@ -492,6 +498,15 @@ def duplicate_task(task_id: int) -> int | None:
                FROM task_checkpoints WHERE task_id = ? ORDER BY checkpoint_order""",
             (new_id, task_id)
         )
+        # Dependencies between the copied checkpoints (matched by their place in the list)
+        old_ids = [r[0] for r in conn.execute(
+            "SELECT id FROM task_checkpoints WHERE task_id = ? ORDER BY checkpoint_order", (task_id,))]
+        new_ids = [r[0] for r in conn.execute(
+            "SELECT id FROM task_checkpoints WHERE task_id = ? ORDER BY checkpoint_order", (new_id,))]
+        id_map = dict(zip(old_ids, new_ids))
+        insert_dependencies(conn, {id_map[c]: [id_map[d] for d in deps if d in id_map]
+                                    for c, deps in _dependencies(conn, task_id).items()
+                                    if c in id_map})
         conn.execute(
             """INSERT INTO task_links (task_id, label, path, link_type)
                SELECT ?, label, path, link_type FROM task_links WHERE task_id = ? ORDER BY id""",
@@ -694,6 +709,169 @@ def task_status(task: dict, checkpoints: list) -> str:
             item.get(key) for item in [task, *checkpoints] for key in ("start_date", "due_date")):
         return STATUS_SCHEDULED
     return status
+
+
+# Dependencies between checkpoints of a task
+# "C depends on A": C can't be started or completed while A isn't completed, and C can't
+# start before A is due. The final checkpoint of an empty kanban depends on all the other
+# checkbox checkpoints of its task without saving it. Counters are optional, so they
+# never take part. A completed checkpoint never holds anything back.
+
+def _dependencies(conn, task_id: int) -> dict:
+    deps = {}
+    for checkpoint_id, depends_on_id in conn.execute(
+            """SELECT d.checkpoint_id, d.depends_on_id FROM checkpoint_dependencies d
+               JOIN task_checkpoints c ON c.id = d.checkpoint_id
+               WHERE c.task_id = ? ORDER BY d.checkpoint_id, d.depends_on_id""", (task_id,)):
+        deps.setdefault(checkpoint_id, []).append(depends_on_id)
+    return deps
+
+
+def insert_dependencies(conn, deps: dict):
+    """Saves {checkpoint_id: [ids it depends on]} inside an open connection."""
+    conn.executemany(
+        "INSERT OR IGNORE INTO checkpoint_dependencies (checkpoint_id, depends_on_id) "
+        "VALUES (?, ?)",
+        [(c, d) for c, ids in deps.items() for d in ids if c != d])
+
+
+def get_dependencies(task_id: int) -> dict:
+    """{checkpoint_id: [ids of the checkpoints it depends on]} as saved (without the
+    dependencies of the final checkpoint, see predecessors)."""
+    with get_connection() as conn:
+        return _dependencies(conn, task_id)
+
+
+def can_be_predecessor(checkpoint: dict) -> bool:
+    """Only checkbox checkpoints other than the final one can hold others back."""
+    return not is_counter(checkpoint) and not checkpoint.get("is_final")
+
+
+def predecessors(checkpoint: dict, checkpoints: list, deps: dict) -> list:
+    """Checkpoints the given one depends on, in the order of the list."""
+    if is_counter(checkpoint):
+        return []
+    if checkpoint.get("is_final"):
+        return [c for c in checkpoints if can_be_predecessor(c)]
+    ids = set(deps.get(checkpoint["id"], []))
+    return [c for c in checkpoints if c["id"] in ids and can_be_predecessor(c)]
+
+
+def blockers(checkpoint: dict, checkpoints: list, deps: dict) -> list:
+    """Predecessors which aren't completed yet. While there are any, the checkpoint can't
+    be started or completed; when it was anyway (a predecessor unticked later), it's
+    shown as out of order."""
+    return [c for c in predecessors(checkpoint, checkpoints, deps) if not c.get("completed")]
+
+
+def dependency_error(checkpoint_id, depends_on: list, checkpoints: list, deps: dict) -> str | None:
+    """Why the checkpoint (None = a new one) can't depend on the given ids, or None.
+    Refused: itself, a counter, the final checkpoint, and anything making a loop."""
+    by_id = {c["id"]: c for c in checkpoints}
+    for d in depends_on:
+        c = by_id.get(d)
+        if c is None or d == checkpoint_id or not can_be_predecessor(c):
+            return f"\"{c['name'] if c else d}\" can't be a checkpoint to wait for."
+    if checkpoint_id is None:
+        return None   # nothing depends on a new checkpoint yet, so no loop is possible
+    # A loop: checkpoint_id is reachable from one of its new predecessors
+    graph = dict(deps)
+    graph[checkpoint_id] = list(depends_on)
+    stack, seen = list(depends_on), set()
+    while stack:
+        current = stack.pop()
+        if current == checkpoint_id:
+            return "These dependencies would make a loop: a checkpoint would wait for itself."
+        if current not in seen:
+            seen.add(current)
+            stack.extend(graph.get(current, []))
+    return None
+
+
+def set_dependencies(checkpoint_id: int, depends_on: list):
+    """Replaces the dependencies of a checkpoint. Raises ValueError (see dependency_error)."""
+    with get_connection() as conn:
+        row = conn.execute("SELECT task_id FROM task_checkpoints WHERE id = ?",
+                           (checkpoint_id,)).fetchone()
+        if not row:
+            return
+        checkpoints = [dict(r) for r in conn.execute(
+            "SELECT * FROM task_checkpoints WHERE task_id = ?", (row[0],))]
+        error = dependency_error(checkpoint_id, depends_on, checkpoints,
+                                 _dependencies(conn, row[0]))
+        if error:
+            raise ValueError(error)
+        conn.execute("DELETE FROM checkpoint_dependencies WHERE checkpoint_id = ?",
+                     (checkpoint_id,))
+        insert_dependencies(conn, {checkpoint_id: depends_on})
+        _touch_task(conn, row[0])
+
+
+def earliest_start(checkpoint: dict, checkpoints: list, deps: dict) -> tuple[str, dict] | None:
+    """(date, predecessor): the latest due date among the predecessors which aren't
+    completed, before which the checkpoint can't start; None without such a limit."""
+    limits = [(c["due_date"], c) for c in blockers(checkpoint, checkpoints, deps)
+              if c.get("due_date")]
+    return max(limits, key=lambda x: x[0]) if limits else None
+
+
+def _topological(checkpoints: list, deps: dict) -> list:
+    """Checkpoints ordered so that each one comes after its predecessors."""
+    remaining = {c["id"]: c for c in checkpoints}
+    ordered = []
+    while remaining:
+        ready = [c for c in remaining.values()
+                 if all(p["id"] not in remaining for p in predecessors(c, checkpoints, deps))]
+        if not ready:   # a loop saved by an older version: keep the rest as it is
+            ordered.extend(remaining.values())
+            break
+        for c in sorted(ready, key=lambda c: c["checkpoint_order"]):
+            ordered.append(c)
+            del remaining[c["id"]]
+    return ordered
+
+
+def _shift(day: str | None, days: int) -> str | None:
+    return (date.fromisoformat(day) + timedelta(days=days)).isoformat() if day else None
+
+
+def plan_dependent_dates(checkpoints: list, deps: dict) -> list[dict]:
+    """Moves checkpoints which would start before a predecessor is due: start and due
+    date move by the same number of days, so the checkpoint keeps its length, and the
+    move goes on down the chain. Completed checkpoints never move. A checkpoint without
+    a start date is placed by its due date. Returns the changes
+    [{id, name, old_start, new_start, old_due, new_due}]; checkpoints are changed in place."""
+    changes = []
+    for c in _topological(checkpoints, deps):
+        if c.get("completed"):
+            continue
+        limit = earliest_start(c, checkpoints, deps)
+        anchor = c.get("start_date") or c.get("due_date")
+        if not limit or not anchor or anchor >= limit[0]:
+            continue
+        days = (date.fromisoformat(limit[0]) - date.fromisoformat(anchor)).days
+        change = {"id": c["id"], "name": c["name"],
+                  "old_start": c.get("start_date"), "old_due": c.get("due_date")}
+        c["start_date"] = _shift(c.get("start_date"), days)
+        c["due_date"] = _shift(c.get("due_date"), days)
+        change.update(new_start=c["start_date"], new_due=c["due_date"])
+        changes.append(change)
+    return changes
+
+
+def apply_dependent_dates(task_id: int) -> list[dict]:
+    """plan_dependent_dates for the task, saved. Returns the changes."""
+    with get_connection() as conn:
+        checkpoints = [dict(r) for r in conn.execute(
+            "SELECT * FROM task_checkpoints WHERE task_id = ? ORDER BY checkpoint_order",
+            (task_id,))]
+        changes = plan_dependent_dates(checkpoints, _dependencies(conn, task_id))
+        conn.executemany(
+            "UPDATE task_checkpoints SET start_date = ?, due_date = ? WHERE id = ?",
+            [(ch["new_start"], ch["new_due"], ch["id"]) for ch in changes])
+        if changes:
+            _touch_task(conn, task_id)
+    return changes
 
 
 def due_reminders(now: str) -> list[dict]:

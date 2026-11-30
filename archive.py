@@ -10,7 +10,8 @@ from datetime import datetime
 from database import (
     get_task, get_checkpoints, get_notes, get_links,
     get_attachments, get_attachment_dir, resolve_attachment_path, to_stored_path,
-    get_connection, delete_task, init_db, checkpoint_progress, unique_path, legacy_status_of
+    get_connection, delete_task, init_db, checkpoint_progress, unique_path, legacy_status_of,
+    get_dependencies, insert_dependencies,
 )
 from config import ARCHIVE_DIR, ATTACHMENTS_DIR, APP_VERSION
 
@@ -44,6 +45,9 @@ def export_task_to_zip(task_id: int, source: str) -> str:
         raise ValueError(f"Task #{task_id} does not exist.")
 
     checkpoints = get_checkpoints(task_id)
+    deps = get_dependencies(task_id)
+    for c in checkpoints:
+        c["depends_on"] = deps.get(c["id"], [])
     notes  = get_notes(task_id)
     links  = get_links(task_id)
     attachments = get_attachments(task_id, include_deleted=True)
@@ -93,8 +97,10 @@ def export_task_to_zip(task_id: int, source: str) -> str:
         planned = ", ".join(f"{label} {c[key]}" for label, key in
                             (("start", "start_date"), ("due", "due_date")) if c.get(key))
         planned = f"  [{planned}]" if planned else ""
+        names = [p["name"] for p in checkpoints if p["id"] in c["depends_on"]]
+        after = f"  (after: {', '.join(names)})" if names else ""
         readme_lines.append(
-            f"  {status}  {c['checkpoint_order']:2}. {c['name']}{when}{planned}")
+            f"  {status}  {c['checkpoint_order']:2}. {c['name']}{when}{planned}{after}")
 
     if notes:
         readme_lines += ["", "NOTES:", "-" * 40]
@@ -238,6 +244,7 @@ def insert_task_data(data: dict, on_hold: bool, open_attachment=None) -> int:
         new_task_id = cur.lastrowid
 
         # Insert checkpoints (old archives use stage_order / stage_type keys)
+        id_map = {}   # id in the archive -> new id, for the dependencies
         for c in checkpoints:
             if "status_group" in c:
                 status_group, group_order = c["status_group"], c.get("group_order")
@@ -271,6 +278,11 @@ def insert_task_data(data: dict, on_hold: bool, open_attachment=None) -> int:
                     c.get("started_at"),
                 )
             )
+            if "id" in c:
+                id_map[c["id"]] = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        insert_dependencies(conn, {id_map[c["id"]]: [id_map[d] for d in c.get("depends_on", [])
+                                                      if d in id_map]
+                                    for c in checkpoints if c.get("id") in id_map})
 
         for n in notes:
             conn.execute(

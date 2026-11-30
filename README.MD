@@ -118,6 +118,10 @@ Each checkpoint can also have its own start and due dates and a reminder, set in
 
 When a checkpoint that isn't completed gets a due date later than the task's, the task's due date moves to match, and a message tells you about it. The same happens when you untick a checkpoint whose due date lies past the task's. A task without a due date stays without one.
 
+A checkbox checkpoint can wait for other checkpoints of the same task: tick them in the **Waits for** list of its dialog. While one of them isn't completed, the checkpoint can't be started or completed; its checkbox is greyed out and the row says "waiting for ...", in red when the one it waits for is overdue. When everything it waits for is done, the row shows "after ..." instead. The dialog refuses a dependency that would make a loop, and a start date (or, without one, a due date) earlier than the due date of a checkpoint it waits for. Counters don't take part in dependencies, and the "Task completed" checkpoint of an empty kanban waits for all the other checkboxes on its own.
+
+Plans move, so dates follow the dependencies. When a checkpoint's due date moves later, every checkpoint waiting for it that would now start too early moves by the same number of days, start and due date together, and the move goes on down the chain; the task's due date follows if needed. One message lists everything that moved. Completed checkpoints never move and never hold anything back. Setting a completed checkpoint back is allowed even when others that wait for it are already started or done: those get marked "out of order" in red until it's completed again.
+
 You can rename a checkpoint, change its type, move it up or down, add new ones at the end and delete them. The last checkpoint of a task made from a template can't be deleted, because a task without checkpoints could never be finished. The "Task completed" checkpoint of an empty kanban works differently: it can't be moved, deleted or turned into a counter, and new checkpoints go in above it. Deleting the last checkpoint above it removes it as well, and the kanban is empty again.
 
 ### Status
@@ -187,7 +191,7 @@ A reminder goes off once, at its time. The app checks every 30 seconds; reminder
 Archiving removes the task from the database and saves it as a ZIP file in `archive/`. The ZIP contains:
 
 - `task.json` with all the task data
-- `README.txt`, a plain-text summary you can read without the app (with the task's dates and reminder, and each checkpoint's state, planned dates and completion date; `[~]` marks a checkpoint in progress)
+- `README.txt`, a plain-text summary you can read without the app (with the task's dates and reminder, and each checkpoint's state, planned dates and completion date; `[~]` marks a checkpoint in progress, "after: ..." the checkpoints it waits for)
 - all attachments, including deleted ones
 
 The Archive window lists archived tasks in two groups, On Hold and Finished, with a search box for titles and descriptions. **Restore** brings a task back to the list it came from (with a new id). **Delete** moves the ZIP to `archive/removed/`. Restoring moves the ZIP to `archive/removed/` as well, so an archive file is never deleted.
@@ -267,7 +271,7 @@ Databases and archives from older versions get converted automatically when you 
 | `reminder_window.py` | the window that lists reminders |
 | `tray.py` | the icon in the system tray and its menu |
 | `autostart.py` | starting the app when you log in (Windows and Linux) |
-| `database.py` | database schema, migrations, all reads and writes, checkpoint states, reminders, templates, note search, checks and working copies |
+| `database.py` | database schema, migrations, all reads and writes, checkpoint states and dependencies, reminders, templates, note search, checks and working copies |
 | `archive.py` | exporting tasks to ZIP and importing them back |
 | `backup.py` | creating, listing, restoring and automatically pruning full backups |
 | `report.py` | the Markdown and CSV export |
@@ -286,4 +290,4 @@ Databases and archives from older versions get converted automatically when you 
 .venv/bin/python test_db.py          (Windows: .venv\Scripts\python.exe test_db.py)
 ```
 
-The tests run in a temporary folder and never touch your real data. They cover task CRUD, checkpoint statuses and templates, the three checkpoint states, counters, the empty kanban and its final checkpoint, start and due dates of tasks and checkpoints, moving a task's due date, the status line, reminders, completion dates, duplicating tasks, note search, archiving with attachments and restoring from the archive, restoring deleted attachments, backups (by hand, automatic, pruning and merge restore), the export, settings, moving data of older versions, converting old database schemas, and recovering a damaged database from its copies.
+The tests run in a temporary folder and never touch your real data. They cover task CRUD, checkpoint statuses and templates, the three checkpoint states, dependencies between checkpoints and the dates moving along them, counters, the empty kanban and its final checkpoint, start and due dates of tasks and checkpoints, moving a task's due date, the status line, reminders, completion dates, duplicating tasks, note search, archiving with attachments and restoring from the archive, restoring deleted attachments, backups (by hand, automatic, pruning and merge restore), the export, settings, moving data of older versions, converting old database schemas, and recovering a damaged database from its copies.

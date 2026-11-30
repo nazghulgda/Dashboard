@@ -599,6 +599,101 @@ def test_checkpoint_in_progress():
     assert ui_helpers.start_color(date.today().isoformat(), False) == ui_helpers.COLORS["text_dim"]
 
 
+def test_checkpoint_dependencies():
+    import task_window
+    tid = database.create_task("Chain", checkpoints=[], due_date="2030-06-30")
+    a = database.add_checkpoint(tid, "A", "check", "2030-06-01", "2030-06-10")
+    b = database.add_checkpoint(tid, "B", "check", None, "2030-06-08")
+    c = database.add_checkpoint(tid, "C", "check", "2030-06-05", "2030-06-08")
+    d = database.add_checkpoint(tid, "D", "check", "2030-06-12", "2030-06-15")
+    n = database.add_checkpoint(tid, "Count", "counter")
+
+    def cps():
+        return database.get_checkpoints(tid)
+
+    def by_name(name):
+        return next(x for x in cps() if x["name"] == name)
+
+    final = by_name(config.DEFAULT_CHECKPOINT["name"])
+
+    # What can and can't be waited for
+    database.set_dependencies(c, [a, b])
+    database.set_dependencies(d, [c])
+    deps = database.get_dependencies(tid)
+    assert deps == {c: [a, b], d: [c]}, deps
+    for wrong in ([c], [n], [final["id"]]):
+        try:
+            database.set_dependencies(c, wrong)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {wrong}")
+    try:
+        database.set_dependencies(a, [d])   # A -> D -> C -> A
+    except ValueError as ex:
+        assert "loop" in str(ex)
+    else:
+        raise AssertionError("accepted a loop")
+    assert database.get_dependencies(tid) == deps, "a refused change keeps the old ones"
+
+    # Blockers, and the final checkpoint waiting for every other checkbox
+    names = lambda items: [x["name"] for x in items]
+    assert names(database.blockers(by_name("C"), cps(), deps)) == ["A", "B"]
+    assert names(database.blockers(by_name("A"), cps(), deps)) == []
+    assert names(database.predecessors(final, cps(), deps)) == ["A", "B", "C", "D"]
+    assert database.predecessors(by_name("Count"), cps(), deps) == []
+    database.set_checkpoint_state(a, "done")
+    assert names(database.blockers(by_name("C"), cps(), deps)) == ["B"]
+    database.set_checkpoint_state(a, "todo")
+
+    # Dates: C starts before A is due, so C and then D move later, keeping their length
+    assert database.earliest_start(by_name("C"), cps(), deps)[0] == "2030-06-10"
+    moved = database.apply_dependent_dates(tid)
+    assert [(m["name"], m["new_start"], m["new_due"]) for m in moved] == [
+        ("C", "2030-06-10", "2030-06-13"),
+        ("D", "2030-06-13", "2030-06-16"),
+    ], moved
+    assert database.apply_dependent_dates(tid) == [], "nothing more to move"
+
+    # A later due date of A moves the chain again; a completed checkpoint stays
+    database.update_checkpoint(a, "A", "check", "2030-06-01", "2030-06-20")
+    database.set_checkpoint_state(d, "done")
+    moved = database.apply_dependent_dates(tid)
+    assert [(m["name"], m["new_start"]) for m in moved] == [("C", "2030-06-20")], moved
+    assert by_name("D")["start_date"] == "2030-06-13"
+    database.set_checkpoint_state(d, "todo")
+    # A completed predecessor doesn't hold anything back
+    database.set_checkpoint_state(a, "done")
+    database.update_checkpoint(a, "A", "check", "2030-06-01", "2030-07-30")
+    assert all(m["name"] != "C" for m in database.apply_dependent_dates(tid))
+
+    # Texts in the rows
+    deps = database.get_dependencies(tid)
+    text = task_window._dependency_text
+    assert text(by_name("C"), cps(), deps, "todo")[0] == "waiting for B"
+    assert text(by_name("C"), cps(), deps, "doing")[0] == "out of order: B isn't completed"
+    assert text(by_name("A"), cps(), deps, "todo")[0] == ""
+    database.set_checkpoint_state(b, "done")
+    assert text(by_name("C"), cps(), deps, "todo")[0] == "after A, B"
+    assert text(final, cps(), deps, "todo")[0] == "waiting for C, D"
+
+    # Duplicate and archive keep the dependencies, deleting a checkpoint drops its own
+    def by_names(task_id):
+        items = database.get_checkpoints(task_id)
+        name_of = {x["id"]: x["name"] for x in items}
+        return {name_of[k]: sorted(name_of[i] for i in v)
+                for k, v in database.get_dependencies(task_id).items()}
+
+    expected = {"C": ["A", "B"], "D": ["C"]}
+    copy_id = database.duplicate_task(tid)
+    assert by_names(copy_id) == expected
+    restored = archive.import_task_from_zip(archive.export_task_to_zip(copy_id, "onhold"))
+    assert by_names(restored) == expected
+    database.delete_checkpoint(c)
+    assert database.get_dependencies(tid) == {}
+    database.delete_task(tid)
+    database.delete_task(restored)
+
+
 def test_parse_date():
     from datetime import date, timedelta
     p = ui_helpers.parse_date
@@ -867,7 +962,8 @@ def main():
              test_restore_backup_merge, test_unique_path, test_migrate_legacy_data,
              test_due_date_and_duplicate, test_empty_kanban_final_checkpoint,
              test_extend_task_due_date, test_started_status_and_progress_text,
-             test_reminders, test_checkpoint_in_progress, test_parse_date, test_completed_at,
+             test_reminders, test_checkpoint_in_progress, test_checkpoint_dependencies,
+             test_parse_date, test_completed_at,
              test_templates, test_legacy_archive_status, test_search_notes,
              test_restore_attachment, test_auto_backup, test_report,
              test_old_schema_migration, test_settings,

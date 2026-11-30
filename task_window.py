@@ -5,6 +5,7 @@ from tkinter import messagebox, filedialog
 import os
 import re
 import shutil
+from datetime import date
 
 from database import (
     get_task, get_checkpoints, set_iteration_count,
@@ -17,6 +18,8 @@ from database import (
     get_attachments, create_attachment, soft_delete_attachment, restore_attachment,
     get_attachment_dir, resolve_attachment_path, unique_path, duplicate_task,
     checkpoint_progress, can_delete_checkpoint, extend_task_due_date,
+    get_dependencies, set_dependencies, predecessors, blockers, can_be_predecessor,
+    dependency_error, earliest_start, apply_dependent_dates,
 )
 from reminders import read_reminder_field, reminder_text, REMINDER_HINT
 from ui_helpers import (
@@ -173,6 +176,7 @@ class TaskWindow:
 
         checkpoints = get_checkpoints(self.task_id)
         self._checkpoints = checkpoints
+        self._deps = get_dependencies(self.task_id)
         done, total = checkpoint_progress(checkpoints)
         self._finished = total > 0 and done == total
         self._update_due_label()
@@ -218,7 +222,13 @@ class TaskWindow:
             command=lambda sid=checkpoint["id"], s=state: self._cycle_checkpoint(sid, s)
         )
         cb.pack(side="left")
-        make_tooltip(cb, "Click: not started → in progress → done")
+        waiting = blockers(checkpoint, checkpoints, self._deps)
+        if waiting and state == STATE_TODO:
+            # Can't start while a checkpoint it depends on isn't completed
+            cb.config(state="disabled")
+            make_tooltip(cb, "Waiting for: " + ", ".join(c["name"] for c in waiting))
+        else:
+            make_tooltip(cb, "Click: not started → in progress → done")
 
         tk.Label(
             row, text=checkpoint["name"], font=FONT_BODY, bg=bg,
@@ -227,6 +237,10 @@ class TaskWindow:
         if state == STATE_DOING:
             tk.Label(row, text="in progress", font=font(8, "italic"), bg=bg,
                      fg=COLORS["accent2"]).pack(side="left", padx=(8, 0))
+        dep_text, dep_color = _dependency_text(checkpoint, checkpoints, self._deps, state)
+        if dep_text:
+            tk.Label(row, text=dep_text, font=FONT_SMALL, bg=bg,
+                     fg=dep_color).pack(side="left", padx=(8, 0))
 
         self._pack_checkpoint_controls(row, checkpoint, checkpoints, bg)
 
@@ -348,19 +362,33 @@ class TaskWindow:
                 lambda y=yview[0]: self._checkpoints_canvas.yview_moveto(y))
 
     def _cycle_checkpoint(self, checkpoint_id: int, old_state: str):
-        """A click on the checkbox: not started -> in progress -> done -> not started."""
-        set_checkpoint_state(checkpoint_id, next_checkpoint_state(old_state))
+        """A click on the checkbox: not started -> in progress -> done -> not started.
+        A checkpoint can't move on while a checkpoint it depends on isn't completed."""
+        new_state = next_checkpoint_state(old_state)
+        checkpoint = next((c for c in self._checkpoints if c["id"] == checkpoint_id), None)
+        waiting = blockers(checkpoint, self._checkpoints, self._deps) if checkpoint else []
+        if new_state != STATE_TODO and waiting:
+            self._reload_kanban_keep_scroll()   # puts the checkbox back as it was
+            messagebox.showinfo(
+                "Waiting for Other Checkpoints",
+                f"\"{checkpoint['name']}\" can't be started or completed before:\n\n"
+                + "\n".join(f"  • {c['name']}" for c in waiting)
+                + "\n\nYou can set it back to \"not started\" with ✏.",
+                parent=self.window)
+            return
+        set_checkpoint_state(checkpoint_id, new_state)
         self._reload_kanban_keep_scroll()
         if old_state == STATE_DONE:
             self._extend_task_due_for(checkpoint_id)
 
     def _extend_task_due_for(self, checkpoint_id: int):
-        """A checkpoint which is not completed anymore counts again: if it's due after
-        the task, the due date of the task moves (see _extend_task_due)."""
+        """A checkpoint which is not completed anymore counts again: checkpoints waiting
+        for it may have to move, and if it's due after the task, the due date of the
+        task moves (see _settle_dates)."""
         checkpoint = next((c for c in get_checkpoints(self.task_id)
                            if c["id"] == checkpoint_id), None)
         if checkpoint and not checkpoint["completed"]:
-            self._extend_task_due(checkpoint["name"], checkpoint.get("due_date"))
+            self._settle_dates(checkpoint["name"], checkpoint.get("due_date"))
 
     def _move_checkpoint(self, checkpoint_id: int, direction: str):
         move_checkpoint(self.task_id, checkpoint_id, direction)
@@ -372,7 +400,8 @@ class TaskWindow:
                    and len(checkpoints) == 2)
         dialog = CheckpointDialog(self.window, checkpoint,
                                   can_delete=can_delete_checkpoint(checkpoint, checkpoints),
-                                  empties_kanban=empties)
+                                  empties_kanban=empties,
+                                  checkpoints=checkpoints, deps=self._deps)
         self.window.wait_window(dialog.window)
         if dialog.result == "deleted":
             delete_checkpoint(checkpoint["id"])
@@ -381,45 +410,64 @@ class TaskWindow:
             r = dialog.result
             update_checkpoint(checkpoint["id"], r["name"], r["checkpoint_type"],
                               r["start_date"], r["due_date"], r["remind_at"])
+            if not checkpoint.get("is_final"):
+                set_dependencies(checkpoint["id"], r["depends_on"])
             completed = bool(checkpoint["completed"])
             if (r.get("state") and r["checkpoint_type"] == "check"
                     and r["state"] != checkpoint_state(checkpoint)):
                 set_checkpoint_state(checkpoint["id"], r["state"])
                 completed = r["state"] == STATE_DONE
             self._reload_kanban_keep_scroll()
-            if not completed:
-                self._extend_task_due(r["name"], r["due_date"])
+            self._settle_dates(r["name"], None if completed else r["due_date"])
 
-    def _extend_task_due(self, checkpoint_name: str, checkpoint_due: str):
-        """A not completed checkpoint due after the task moves the due date of the task.
-        The user is told about it in a message which has to be confirmed. Callers pass
-        only checkpoints which are not completed: a completed one never limits the task."""
-        old_due = extend_task_due_date(self.task_id, checkpoint_due)
-        if not old_due:
+    def _settle_dates(self, checkpoint_name: str, checkpoint_due: str | None):
+        """After a checkpoint changed: checkpoints which would start before a checkpoint
+        they depend on is due move later (down the whole chain), and the due date of the
+        task moves to the latest due date of a checkpoint which isn't completed.
+        checkpoint_due: the due date of the changed checkpoint, None when it's completed.
+        All changes are listed in one message which has to be confirmed."""
+        moved = apply_dependent_dates(self.task_id)
+        dues = [d for d in [checkpoint_due] + [m["new_due"] for m in moved] if d]
+        old_due = extend_task_due_date(self.task_id, max(dues)) if dues else None
+        if not moved and not old_due:
             return
-        self.task["due_date"] = checkpoint_due
-        self._update_due_label()
-        messagebox.showinfo(
-            "Task Due Date Changed",
-            f"Checkpoint \"{checkpoint_name}\" is due {checkpoint_due}, after the due date "
-            f"of the task.\n\nThe due date of the task changes from {old_due} "
-            f"to {checkpoint_due}.",
-            parent=self.window
-        )
+        if old_due:
+            self.task["due_date"] = max(dues)
+        self._reload_kanban_keep_scroll()
+
+        lines = []
+        if moved:
+            lines.append("Checkpoints moved after the checkpoints they wait for:")
+            for m in moved:
+                parts = [f"start {m['old_start']} → {m['new_start']}" if m["old_start"] else "",
+                         f"due {m['old_due']} → {m['new_due']}" if m["old_due"] else ""]
+                lines.append(f"  • {m['name']}: " + ", ".join(p for p in parts if p))
+        if old_due:
+            if lines:
+                lines.append("")
+            if not moved:
+                lines.append(f"Checkpoint \"{checkpoint_name}\" is due {checkpoint_due}, "
+                             f"after the due date of the task.")
+                lines.append("")
+            lines.append(f"The due date of the task changes from {old_due} to {max(dues)}.")
+        messagebox.showinfo("Dates Changed" if moved else "Task Due Date Changed",
+                            "\n".join(lines), parent=self.window)
 
     def _add_checkpoint(self):
-        dialog = CheckpointDialog(self.window)
+        dialog = CheckpointDialog(self.window, checkpoints=self._checkpoints, deps=self._deps)
         self.window.wait_window(dialog.window)
         if dialog.result:
             r = dialog.result
-            add_checkpoint(self.task_id, r["name"], r["checkpoint_type"],
-                           r["start_date"], r["due_date"], r["remind_at"])
+            new_id = add_checkpoint(self.task_id, r["name"], r["checkpoint_type"],
+                                    r["start_date"], r["due_date"], r["remind_at"])
+            if r["depends_on"]:
+                set_dependencies(new_id, r["depends_on"])
             self._load_kanban()
             # Scroll down to show the new checkpoint
             if self._checkpoints_canvas:
                 self._checkpoints_canvas.after(50,
                     lambda: self._checkpoints_canvas.yview_moveto(1.0))
-            self._extend_task_due(r["name"], r["due_date"])
+            self._settle_dates(r["name"], r["due_date"])
 
     # Panel: Notes
 
@@ -897,6 +945,35 @@ class TaskWindow:
                 self.desc_label.pack_forget()
 
 
+def _dependency_text(checkpoint: dict, checkpoints: list, deps: dict, state: str) -> tuple:
+    """(text, colour) about what the checkpoint waits for, ('', None) when nothing:
+      "waiting for A, B"  not started, a checkpoint it depends on isn't completed
+                          (red when one of them is overdue)
+      "A not completed"   started or completed anyway (a checkpoint it depends on was
+                          set back later): out of order, red
+      "after A"           everything it waits for is completed"""
+    preds = predecessors(checkpoint, checkpoints, deps)
+    if not preds or state == STATE_DONE and not blockers(checkpoint, checkpoints, deps):
+        return "", None
+    waiting = blockers(checkpoint, checkpoints, deps)
+
+    def names(items):
+        shown = [c["name"] for c in items[:2]]
+        return ", ".join(shown) + (f" +{len(items) - 2}" if len(items) > 2 else "")
+
+    if waiting and state == STATE_TODO:
+        today = date.today().isoformat()
+        late = any(c.get("due_date") and c["due_date"] < today for c in waiting)
+        return (f"waiting for {names(waiting)}" + (" (overdue)" if late else ""),
+                COLORS["overdue"] if late else COLORS["idle"])
+    if waiting:
+        verb = "isn't" if len(waiting) == 1 else "aren't"
+        return f"out of order: {names(waiting)} {verb} completed", COLORS["overdue"]
+    if checkpoint.get("is_final"):
+        return "", None
+    return f"after {names(preds)}", COLORS["text_dim"]
+
+
 def _pending_reminder_text(item: dict) -> str:
     """'reminder YYYY-MM-DD HH:MM' for a task or checkpoint whose reminder hasn't gone
     off yet, empty otherwise."""
@@ -915,14 +992,17 @@ def latest_checkpoint_due(checkpoints: list) -> dict | None:
 # Dialog: Add / Edit Checkpoint
 
 class CheckpointDialog(Dialog):
-    """Without checkpoint: adds a new one. With checkpoint: edits its name, type and
-    dates or deletes it. result: None = cancelled, "deleted", or
-    {name, checkpoint_type, start_date, due_date}."""
+    """Without checkpoint: adds a new one. With checkpoint: edits its name, type, state,
+    dates, dependencies and reminder, or deletes it. checkpoints, deps: the other
+    checkpoints of the task and their dependencies. result: None = cancelled, "deleted",
+    or {name, checkpoint_type, state, start_date, due_date, remind_at, depends_on}."""
 
     def __init__(self, parent, checkpoint: dict = None, can_delete: bool = True,
-                 empties_kanban: bool = False):
+                 empties_kanban: bool = False, checkpoints: list = None, deps: dict = None):
         self.checkpoint = checkpoint
         self.empties_kanban = empties_kanban
+        self.checkpoints = checkpoints or []
+        self.deps = deps or {}
         is_final = bool((checkpoint or {}).get("is_final"))
         super().__init__(parent, "Edit Checkpoint" if checkpoint else "Add Checkpoint")
 
@@ -954,6 +1034,34 @@ class CheckpointDialog(Dialog):
         self.remind_var = self.add_entry(reminder_text((checkpoint or {}).get("remind_at")))
         self.add_hint(REMINDER_HINT)
 
+        # Checkpoints this one waits for
+        self._candidates = [c for c in self.checkpoints if can_be_predecessor(c)
+                            and c["id"] != (checkpoint or {}).get("id")]
+        self.deps_list = None
+        if is_final:
+            self.add_hint("Waits for all the other checkpoints (counters excluded).")
+        elif self._candidates:
+            self.add_label("Waits for (optional; click to select or clear)")
+            box = tk.Frame(self.form, bg=COLORS["bg"])
+            box.pack(fill="x", pady=(2, 0))
+            self.deps_list = tk.Listbox(
+                box, selectmode="multiple", exportselection=False, activestyle="none",
+                height=min(len(self._candidates), 6), font=FONT_BODY,
+                bg=COLORS["card"], fg=COLORS["text"], relief="flat", highlightthickness=0,
+                selectbackground=COLORS["accent2"], selectforeground=COLORS["bg"])
+            self.deps_list.pack(side="left", fill="x", expand=True)
+            if len(self._candidates) > 6:
+                sb = tk.Scrollbar(box, orient="vertical", command=self.deps_list.yview)
+                sb.pack(side="right", fill="y")
+                self.deps_list.config(yscrollcommand=sb.set)
+            current = set(self.deps.get((checkpoint or {}).get("id"), []))
+            for i, c in enumerate(self._candidates):
+                self.deps_list.insert("end", f"{c['checkpoint_order']}. {c['name']}")
+                if c["id"] in current:
+                    self.deps_list.selection_set(i)
+            self.add_hint("It can't be started before they're completed, nor start before "
+                          "they're due. Counters don't take part.")
+
         btn_row = self.add_buttons("Save" if checkpoint else "Add", self._confirm)
 
         if checkpoint:
@@ -976,9 +1084,41 @@ class CheckpointDialog(Dialog):
         except ValueError as ex:
             self.show_error(str(ex))
             return
-        self.result = {"name": name, "checkpoint_type": self.type_var.get(),
+        checkpoint_type = self.type_var.get()
+        depends_on = []
+        if self.deps_list is not None and checkpoint_type == "check":
+            depends_on = [self._candidates[i]["id"] for i in self.deps_list.curselection()]
+        own_id = (self.checkpoint or {}).get("id")
+        error = dependency_error(own_id, depends_on, self.checkpoints, self.deps)
+        if error:
+            self.show_error(error)
+            return
+
+        # The checkpoint as it would be saved, to check it against what it waits for
+        state = self.state_var.get() if self.state_var else None
+        planned = dict(self.checkpoint or {"id": own_id, "checkpoint_order": 0, "completed": 0},
+                       checkpoint_type=checkpoint_type, start_date=start_date,
+                       due_date=due_date)
+        deps = dict(self.deps)
+        if not planned.get("is_final"):
+            deps[own_id] = depends_on
+        waiting = blockers(planned, self.checkpoints, deps)
+        current_state = checkpoint_state(self.checkpoint) if self.checkpoint else STATE_TODO
+        if waiting and state not in (None, STATE_TODO) and state != current_state:
+            self.show_error("It can't be started or completed before: "
+                            + ", ".join(c["name"] for c in waiting) + ".")
+            return
+        limit = earliest_start(planned, self.checkpoints, deps)
+        anchor = start_date or due_date
+        if limit and anchor and anchor < limit[0] and state != STATE_DONE:
+            field = "Start date" if start_date else "Due date"
+            self.show_error(f"{field} can't be before {limit[0]}, the due date of "
+                            f"\"{limit[1]['name']}\" it waits for.")
+            return
+
+        self.result = {"name": name, "checkpoint_type": checkpoint_type,
                        "start_date": start_date, "due_date": due_date, "remind_at": remind_at,
-                       "state": self.state_var.get() if self.state_var else None}
+                       "state": state, "depends_on": depends_on}
         self.window.destroy()
 
     def _delete(self):
