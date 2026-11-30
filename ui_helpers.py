@@ -298,13 +298,14 @@ class Dialog:
         return row
 
 
-# Due dates
+# Start and due dates
 
-DUE_DATE_HINT = "YYYY-MM-DD, \"today\" or +N (days from today); empty = no due date"
+DATE_HINT = "YYYY-MM-DD, \"today\" or +N (days from today); empty = no date"
+DATE_ERROR = "use YYYY-MM-DD, \"today\" or +N days."
 
 
-def parse_due_date(text: str):
-    """Converts what the user typed into 'YYYY-MM-DD' (None = no due date).
+def parse_date(text: str):
+    """Converts what the user typed into 'YYYY-MM-DD' (None = no date).
     Accepts 2026-11-20, "today" and +N = N days from today. Raises ValueError."""
     text = text.strip().lower()
     if not text:
@@ -316,6 +317,34 @@ def parse_due_date(text: str):
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
         raise ValueError(f"Unknown date: {text}")
     return date.fromisoformat(text).isoformat()
+
+
+def parse_date_range(start_text: str, due_text: str) -> tuple:
+    """(start_date, due_date) from the two fields of a dialog. Raises ValueError with
+    a message for the user when a date is wrong or the start is after the due date."""
+    try:
+        start = parse_date(start_text)
+    except ValueError:
+        raise ValueError("Start date: " + DATE_ERROR) from None
+    try:
+        due = parse_date(due_text)
+    except ValueError:
+        raise ValueError("Due date: " + DATE_ERROR) from None
+    if start and due and start > due:
+        raise ValueError("The start date is after the due date.")
+    return start, due
+
+
+def start_text(start_date, finished: bool) -> str:
+    """"start YYYY-MM-DD", empty without a date or for a finished task or checkpoint."""
+    return f"start {start_date}" if start_date and not finished else ""
+
+
+def start_color(start_date, started: bool) -> str:
+    """Amber when the planned start has passed and the work hasn't started yet."""
+    if start_date and not started and start_date < date.today().isoformat():
+        return COLORS["idle"]
+    return COLORS["text_dim"]
 
 
 def due_state(due_date, finished: bool):
@@ -339,6 +368,34 @@ def due_text(due_date, finished: bool) -> str:
     if state == "today":
         return "due today"
     return f"due {due_date}"
+
+
+def days_left_text(due_date, finished: bool) -> str:
+    """"N days left", "due today" or "N days overdue"; empty without a due date or
+    for a finished task."""
+    if not due_date or finished:
+        return ""
+    days = (date.fromisoformat(due_date) - date.today()).days
+    if days > 0:
+        return f"{days} day{'s' if days != 1 else ''} left"
+    if days == 0:
+        return "due today"
+    return f"{-days} day{'s' if days != -1 else ''} overdue"
+
+
+def progress_text(status: str, done: int, total: int, due_date, doing: int = 0) -> str:
+    """Status line of a task:
+    "In progress  ·  2 of 5 completed  ·  1 in progress  ·  12 days left"."""
+    finished = total > 0 and done == total
+    parts = [status]
+    if total:
+        parts.append(f"{done} of {total} completed")
+    if doing:
+        parts.append(f"{doing} in progress")
+    left = days_left_text(due_date, finished)
+    if left:
+        parts.append(left)
+    return "  ·  ".join(parts)
 
 
 def due_color(due_date, finished: bool) -> str:

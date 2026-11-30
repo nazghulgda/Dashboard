@@ -44,6 +44,8 @@ SETTINGS_PATH = str(DATA_DIR / "settings.json")
 
 # Lock file which allows only one running copy of the application
 INSTANCE_LOCK_PATH = str(DATA_DIR / "n-dashboard.lock")
+# A second start of the application leaves this file; the running copy shows its window
+SHOW_REQUEST_PATH = str(DATA_DIR / "show.request")
 
 # Copied into a new database as the "Default" template, which is then edited in
 # Settings -> Kanban templates; changes here affect new databases only.
@@ -63,17 +65,19 @@ DEFAULT_TEMPLATE = [
   {"name": "Closed",       "type": "check",   "status": None},
 ]
 
-# The only checkpoint of a task created with "Empty kanban"
+# Final checkpoint of an empty kanban: added together with its first checkpoint,
+# always kept at the end of the list
 DEFAULT_CHECKPOINT = {"name": "Task completed", "type": "check"}
 
 # Statuses which do not depend on the template
-STATUS_NOT_STARTED = "Not started"   # no checkpoint completed
-STATUS_IN_PROGRESS = "In progress"   # started, but no status of the template reached yet
+STATUS_NOT_STARTED = "Not started"   # no checkpoint completed and no dates set
+STATUS_SCHEDULED   = "Scheduled"     # no checkpoint completed, but the task or a checkpoint has dates
+STATUS_IN_PROGRESS = "In progress"   # a checkpoint in progress or completed, no status of the template reached yet
 STATUS_FINISHED    = "Finished"      # every checkpoint completed
 
 # Main program window settings
 APP_TITLE = "n-dashboard"
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.9.0"
 MAIN_WINDOW_SIZE = "900x600"
 
 # Database check interval in ms (600 000 ms = 10 minutes)

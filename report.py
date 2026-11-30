@@ -5,9 +5,9 @@ from datetime import date, datetime
 
 from config import APP_TITLE, STATUS_FINISHED
 from database import (get_all_tasks, get_on_hold_tasks, get_checkpoints_by_task,
-                      checkpoint_progress, checkpoint_status)
+                      checkpoint_progress, task_status)
 
-COLUMNS = ["Title", "List", "Status", "Progress", "Due date", "Created",
+COLUMNS = ["Title", "List", "Status", "Progress", "Start date", "Due date", "Created",
            "Last activity", "Description"]
 
 
@@ -27,8 +27,9 @@ def collect_rows(include_on_hold: bool = True) -> list[dict]:
             rows.append({
                 "Title":         t["title"],
                 "List":          list_name,
-                "Status":        checkpoint_status(cps),
+                "Status":        task_status(t, cps),
                 "Progress":      f"{done}/{total}",
+                "Start date":    t["start_date"] or "",
                 "Due date":      t["due_date"] or "",
                 "Created":       t["created_at"][:10],
                 "Last activity": (t["updated_at"] or "")[:16].replace("T", " "),

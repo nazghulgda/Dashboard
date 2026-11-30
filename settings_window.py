@@ -12,6 +12,9 @@ from database import (
     delete_template_checkpoint, move_template_checkpoint,
 )
 from theme import THEME_NAMES, get_theme_name, set_theme
+from tray import tray_available
+from autostart import autostart_supported, autostart_enabled, set_autostart
+from reminders import format_time
 from ui_helpers import (
     COLORS, FONT_HEADING, FONT_BODY, FONT_SMALL, font, Dialog, make_button,
     make_icon_button, make_scroll_area, open_path, remember_geometry,
@@ -26,11 +29,13 @@ CHECKPOINT_TYPES = [("check", "Checkbox"), ("counter", "Counter (+/−)")]
 
 class SettingsDialog:
     """on_theme_change: called after the theme was changed (windows are rebuilt).
-    on_templates: opens the editor of kanban templates."""
+    on_templates: opens the editor of kanban templates.
+    on_tray_change: called after the tray or reminder settings were applied."""
 
-    def __init__(self, parent, on_theme_change=None, on_templates=None):
+    def __init__(self, parent, on_theme_change=None, on_templates=None, on_tray_change=None):
         self.on_theme_change = on_theme_change
         self.on_templates = on_templates
+        self.on_tray_change = on_tray_change
 
         self.window = tk.Toplevel(parent)
         self.window.title("Settings")
@@ -100,6 +105,37 @@ class SettingsDialog:
                  bg=COLORS["bg"], fg=COLORS["text"]).pack(side="left")
         self._hint(body, "0 = off")
 
+        # Tray and reminders
+        self._section(body, "System tray and reminders")
+        self._tray_var = tk.BooleanVar(value=settings.get("tray") and tray_available())
+        tray_cb = tk.Checkbutton(body, text="Keep running in the system tray when the window "
+                                 "is closed", variable=self._tray_var, **self._radio_style())
+        tray_cb.pack(anchor="w")
+        if not tray_available():
+            tray_cb.config(state="disabled")
+            self._hint(body, "The system tray isn't available on this system.")
+        self._autostart_var = tk.BooleanVar(value=autostart_supported() and autostart_enabled())
+        if autostart_supported():
+            tk.Checkbutton(body, text="Start when I log in (hidden in the tray)",
+                           variable=self._autostart_var,
+                           **self._radio_style()).pack(anchor="w")
+        row = tk.Frame(body, bg=COLORS["bg"])
+        row.pack(fill="x")
+        self._reminders_var = tk.BooleanVar(value=settings.get("reminders"))
+        tk.Checkbutton(row, text="Reminders on", variable=self._reminders_var,
+                       **self._radio_style()).pack(side="left")
+        tk.Label(row, text="   default time", font=FONT_BODY,
+                 bg=COLORS["bg"], fg=COLORS["text"]).pack(side="left")
+        self._time_var = tk.StringVar(value=settings.get("reminder_time"))
+        tk.Entry(row, textvariable=self._time_var, width=6, font=FONT_BODY,
+                 bg=COLORS["card"], fg=COLORS["text"], insertbackground=COLORS["text"],
+                 relief="flat").pack(side="left", padx=6, ipady=2)
+        tk.Label(row, text="(HH:MM)", font=FONT_SMALL, bg=COLORS["bg"],
+                 fg=COLORS["text_dim"]).pack(side="left")
+        self._hint(body, "Each task and checkpoint can have its own reminder (date and time).\n"
+                         "The default time is used when a reminder has only a date.\n"
+                         "Reminders which passed while the application was closed come at its start.")
+
         # Templates
         self._section(body, "Kanban templates")
         make_button(body, "Edit templates...", self._open_templates,
@@ -128,7 +164,7 @@ class SettingsDialog:
     @staticmethod
     def _hint(parent, text: str):
         tk.Label(parent, text=text, font=FONT_SMALL, bg=COLORS["bg"],
-                 fg=COLORS["text_dim"]).pack(anchor="w", pady=(2, 0))
+                 fg=COLORS["text_dim"], justify="left").pack(anchor="w", pady=(2, 0))
 
     @staticmethod
     def _spinbox(parent, var, low: int, high: int) -> tk.Spinbox:
@@ -149,6 +185,24 @@ class SettingsDialog:
             self.on_templates()
 
     def _apply(self):
+        try:
+            reminder_time = format_time(self._time_var.get())
+        except ValueError:
+            messagebox.showerror("Settings", "Default reminder time: use HH:MM, e.g. 09:00.",
+                                 parent=self.window)
+            return
+        if autostart_supported() and self._autostart_var.get() != autostart_enabled():
+            try:
+                set_autostart(self._autostart_var.get())
+            except OSError as ex:
+                messagebox.showerror("Settings", f"Start at login could not be changed:\n{ex}",
+                                     parent=self.window)
+                return
+        settings.update(tray=bool(self._tray_var.get()),
+                        reminders=bool(self._reminders_var.get()),
+                        reminder_time=reminder_time)
+        if self.on_tray_change:
+            self.on_tray_change()
         days = next((d for label, d in AUTO_BACKUP_CHOICES if label == self._backup_var.get()),
                     settings.get("auto_backup_days"))
         settings.update(

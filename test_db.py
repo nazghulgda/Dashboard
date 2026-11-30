@@ -18,6 +18,10 @@ import settings
 import ui_helpers
 
 
+def _status(task_id: int) -> str:
+    return database.checkpoint_status(database.get_checkpoints(task_id))
+
+
 def _isolate(tmp: str):
     """Points every module at the temporary folder. Modules copy paths from
     config at import time, so each copy is replaced."""
@@ -64,7 +68,7 @@ def test_crud():
     assert database.get_links(tid) == []
 
     # Changing a checkpoint which does not exist anymore is not an error
-    database.set_checkpoint_completed(cps[0]["id"], True)
+    database.set_checkpoint_state(cps[0]["id"], "done")
     database.set_iteration_count(cps[0]["id"], 1)
     database.update_checkpoint(cps[0]["id"], "x", "check")
 
@@ -78,13 +82,13 @@ def test_counters_are_optional():
 
     # Unused counters are not counted
     assert database.get_task_progress(tid) == (0, len(checks))
-    assert database.get_task_checkpoint_status(tid) == config.STATUS_NOT_STARTED
+    assert _status(tid) == config.STATUS_NOT_STARTED
 
     # All checkboxes done, counters untouched -> task is finished
     for c in checks:
-        database.set_checkpoint_completed(c["id"], True)
+        database.set_checkpoint_state(c["id"], "done")
     assert database.get_task_progress(tid) == (len(checks), len(checks))
-    assert database.get_task_checkpoint_status(tid) == config.STATUS_FINISHED
+    assert _status(tid) == config.STATUS_FINISHED
 
     # A used counter counts as a finished checkpoint
     database.set_iteration_count(counters[0]["id"], 2)
@@ -92,13 +96,13 @@ def test_counters_are_optional():
 
     # Group containing a counter is completed by its checkboxes alone
     for c in checks:
-        database.set_checkpoint_completed(c["id"], False)
+        database.set_checkpoint_state(c["id"], "todo")
     database.set_iteration_count(counters[0]["id"], 0)
     # ("In review" = template checkpoints 7 and 8, where 7 is a counter)
     for c in checks:
         if c["template_order"] in (1, 2, 3, 4, 5, 8):
-            database.set_checkpoint_completed(c["id"], True)
-    assert database.get_task_checkpoint_status(tid) == "In review"
+            database.set_checkpoint_state(c["id"], "done")
+    assert _status(tid) == "In review"
 
     database.delete_task(tid)
 
@@ -151,23 +155,23 @@ def test_status_after_move_delete():
     # Groups are bound to template checkpoints, not to their position on the list
     tid = database.create_task("Status")
     by_tpl = {c["template_order"]: c for c in database.get_checkpoints(tid)}
-    database.set_checkpoint_completed(by_tpl[1]["id"], True)
-    database.set_checkpoint_completed(by_tpl[2]["id"], True)
-    assert database.get_task_checkpoint_status(tid) == "Started"
+    database.set_checkpoint_state(by_tpl[1]["id"], "done")
+    database.set_checkpoint_state(by_tpl[2]["id"], "done")
+    assert _status(tid) == "Started"
 
     for _ in range(len(by_tpl)):
         database.move_checkpoint(tid, by_tpl[2]["id"], "down")
     assert database.get_checkpoints(tid)[-1]["id"] == by_tpl[2]["id"]
-    assert database.get_task_checkpoint_status(tid) == "Started"
+    assert _status(tid) == "Started"
 
     # "In progress" = 3, 4, 5; with 3 deleted the group is completed by 4 and 5
     assert database.delete_checkpoint(by_tpl[3]["id"])
     orders = [c["checkpoint_order"] for c in database.get_checkpoints(tid)]
     assert orders == list(range(1, len(orders) + 1)), "orders not renumbered"
-    assert database.get_task_checkpoint_status(tid) == "Started"
-    database.set_checkpoint_completed(by_tpl[4]["id"], True)
-    database.set_checkpoint_completed(by_tpl[5]["id"], True)
-    assert database.get_task_checkpoint_status(tid) == "In progress"
+    assert _status(tid) == "Started"
+    database.set_checkpoint_state(by_tpl[4]["id"], "done")
+    database.set_checkpoint_state(by_tpl[5]["id"], "done")
+    assert _status(tid) == "In progress"
 
     # The same status computed from the batch query of the task list
     batch = database.get_checkpoints_by_task(on_hold=False)[tid]
@@ -176,7 +180,11 @@ def test_status_after_move_delete():
 
 
 def test_archive_roundtrip():
-    tid = database.create_task("Roundtrip", "with everything")
+    tid = database.create_task("Roundtrip", "with everything",
+                               start_date="2030-01-01", due_date="2030-01-31")
+    first_cp = database.get_checkpoints(tid)[0]
+    database.update_checkpoint(first_cp["id"], first_cp["name"], first_cp["checkpoint_type"],
+                               "2030-01-02", "2030-01-10")
     database.create_note(tid, "Note", "**content**")
     database.create_link(tid, "Folder", r"C:\somewhere", "folder")
     att_dir = database.get_attachment_dir(tid, "Roundtrip")
@@ -199,6 +207,9 @@ def test_archive_roundtrip():
     new_id = archive.import_task_from_zip(zip_path)
     task = database.get_task(new_id)
     assert task["title"] == "Roundtrip" and task["description"] == "with everything"
+    assert (task["start_date"], task["due_date"]) == ("2030-01-01", "2030-01-31")
+    restored_cp = database.get_checkpoints(new_id)[0]
+    assert (restored_cp["start_date"], restored_cp["due_date"]) == ("2030-01-02", "2030-01-10")
     assert len(database.get_checkpoints(new_id)) == len(config.DEFAULT_TEMPLATE)
     assert [n["content"] for n in database.get_notes(new_id)] == ["**content**"]
     assert [l["path"] for l in database.get_links(new_id)] == [r"C:\somewhere"]
@@ -297,21 +308,35 @@ def test_migrate_legacy_data():
 
 
 def test_due_date_and_duplicate():
-    tid = database.create_task("Due", "desc", due_date="2030-01-31")
-    assert database.get_task(tid)["due_date"] == "2030-01-31"
+    tid = database.create_task("Due", "desc", due_date="2030-01-31", start_date="2030-01-05")
+    task = database.get_task(tid)
+    assert (task["start_date"], task["due_date"]) == ("2030-01-05", "2030-01-31")
     database.update_task(tid, "Due", "desc", None)
-    assert database.get_task(tid)["due_date"] is None
-    database.update_task(tid, "Due", "desc", "2030-02-01")
+    task = database.get_task(tid)
+    assert task["due_date"] is None and task["start_date"] is None
+    database.update_task(tid, "Due", "desc", "2030-02-01", "2030-01-10")
 
     cps = database.get_checkpoints(tid)
-    database.set_checkpoint_completed(cps[0]["id"], True)
+    assert cps[0]["start_date"] is None and cps[0]["due_date"] is None
+    database.update_checkpoint(cps[0]["id"], cps[0]["name"], cps[0]["checkpoint_type"],
+                               "2030-01-10", "2030-01-15")
+    added = database.add_checkpoint(tid, "Extra", "check", None, "2030-01-20")
+    by_id = {c["id"]: c for c in database.get_checkpoints(tid)}
+    assert (by_id[cps[0]["id"]]["start_date"], by_id[cps[0]["id"]]["due_date"]) == \
+        ("2030-01-10", "2030-01-15")
+    assert (by_id[added]["start_date"], by_id[added]["due_date"]) == (None, "2030-01-20")
+    cps = database.get_checkpoints(tid)
+    database.set_checkpoint_state(cps[0]["id"], "done")
     database.create_note(tid, "Note", "x")
     database.create_link(tid, "Spec", r"C:\spec.docx", "file")
 
     copy_id = database.duplicate_task(tid)
     copy = database.get_task(copy_id)
     assert copy["title"] == "Due (copy)" and copy["due_date"] == "2030-02-01"
+    assert copy["start_date"] == "2030-01-10"
     copy_cps = database.get_checkpoints(copy_id)
+    assert [(c["start_date"], c["due_date"]) for c in copy_cps] == \
+        [(c["start_date"], c["due_date"]) for c in cps]
     assert [c["name"] for c in copy_cps] == [c["name"] for c in cps]
     assert [c["status_group"] for c in copy_cps] == [c["status_group"] for c in cps]
     assert not any(c["completed"] for c in copy_cps), "copy must start not completed"
@@ -321,9 +346,262 @@ def test_due_date_and_duplicate():
     database.delete_task(copy_id)
 
 
-def test_parse_due_date():
+def test_empty_kanban_final_checkpoint():
+    final_name = config.DEFAULT_CHECKPOINT["name"]
+    tid = database.create_task("Empty", checkpoints=[])
+    assert database.get_checkpoints(tid) == [], "empty kanban starts without checkpoints"
+    assert _status(tid) == config.STATUS_NOT_STARTED
+
+    def names():
+        return [c["name"] for c in database.get_checkpoints(tid)]
+
+    first = database.add_checkpoint(tid, "First")
+    assert names() == ["First", final_name], "final checkpoint comes with the first one"
+    second = database.add_checkpoint(tid, "Second", "counter")
+    third = database.add_checkpoint(tid, "Third")
+    assert names() == ["First", "Second", "Third", final_name]
+    cps = database.get_checkpoints(tid)
+    assert [c["checkpoint_order"] for c in cps] == [1, 2, 3, 4]
+    final = cps[-1]
+    assert final["is_final"] == 1 and sum(c["is_final"] for c in cps) == 1
+
+    # The final checkpoint never moves, and nothing moves below it
+    database.move_checkpoint(tid, final["id"], "up")
+    database.move_checkpoint(tid, third, "down")
+    assert names() == ["First", "Second", "Third", final_name]
+    database.move_checkpoint(tid, first, "down")
+    assert names() == ["Second", "First", "Third", final_name]
+
+    # Its type stays a checkbox, the name and dates can change
+    database.update_checkpoint(final["id"], "Done", "counter", None, "2030-01-01")
+    final = database.get_checkpoints(tid)[-1]
+    assert (final["name"], final["checkpoint_type"], final["due_date"]) == \
+        ("Done", "check", "2030-01-01")
+
+    # It can't be deleted; deleting the last checkpoint before it empties the kanban
+    assert not database.can_delete_checkpoint(final, database.get_checkpoints(tid))
+    assert not database.delete_checkpoint(final["id"])
+    assert database.delete_checkpoint(second) and database.delete_checkpoint(third)
+    assert names() == ["First", "Done"]
+    assert [c["checkpoint_order"] for c in database.get_checkpoints(tid)] == [1, 2]
+    assert database.delete_checkpoint(first)
+    assert database.get_checkpoints(tid) == []
+    database.add_checkpoint(tid, "Again")
+    assert names() == ["Again", final_name]
+
+    # Duplicate and archive keep the final checkpoint
+    copy_id = database.duplicate_task(tid)
+    assert [c["is_final"] for c in database.get_checkpoints(copy_id)] == [0, 1]
+    database.add_checkpoint(copy_id, "Later")
+    assert [c["name"] for c in database.get_checkpoints(copy_id)] == ["Again", "Later", final_name]
+    zip_path = archive.export_task_to_zip(copy_id, "onhold")
+    restored = archive.import_task_from_zip(zip_path)
+    assert [c["is_final"] for c in database.get_checkpoints(restored)] == [0, 0, 1]
+    database.delete_task(tid)
+    database.delete_task(restored)
+
+    # A task from a template has no final checkpoint; its last checkpoint stays
+    tpl_task = database.create_task("From template")
+    cps = database.get_checkpoints(tpl_task)
+    assert not any(c["is_final"] for c in cps)
+    for c in cps[1:]:
+        assert database.delete_checkpoint(c["id"])
+    assert not database.delete_checkpoint(cps[0]["id"]), "last checkpoint must stay"
+    database.add_checkpoint(tpl_task, "Added")
+    assert [c["name"] for c in database.get_checkpoints(tpl_task)] == [cps[0]["name"], "Added"]
+    database.delete_task(tpl_task)
+
+
+def test_extend_task_due_date():
+    tid = database.create_task("Extend", due_date="2030-01-10")
+    assert database.extend_task_due_date(tid, None) is None
+    assert database.extend_task_due_date(tid, "2030-01-05") is None
+    assert database.extend_task_due_date(tid, "2030-01-10") is None
+    assert database.get_task(tid)["due_date"] == "2030-01-10"
+    assert database.extend_task_due_date(tid, "2030-01-20") == "2030-01-10"
+    assert database.get_task(tid)["due_date"] == "2030-01-20"
+    no_due = database.create_task("No due")
+    assert database.extend_task_due_date(no_due, "2030-01-20") is None
+    assert database.get_task(no_due)["due_date"] is None
+    database.delete_task(tid)
+    database.delete_task(no_due)
+
+
+def test_started_status_and_progress_text():
     from datetime import date, timedelta
-    p = ui_helpers.parse_due_date
+    plain = database.create_task("Plain")
+    task = database.get_task(plain)
+    cps = database.get_checkpoints(plain)
+    assert database.task_status(task, cps) == config.STATUS_NOT_STARTED
+
+    # A date on the task or on any checkpoint makes it "Scheduled"
+    assert database.task_status(dict(task, start_date="2030-01-01"), cps) == config.STATUS_SCHEDULED
+    database.update_checkpoint(cps[2]["id"], cps[2]["name"], cps[2]["checkpoint_type"],
+                               None, "2030-01-05")
+    cps = database.get_checkpoints(plain)
+    assert database.task_status(task, cps) == config.STATUS_SCHEDULED
+    # Once something is completed, the checkpoints decide the status
+    database.set_checkpoint_state(cps[0]["id"], "done")
+    cps = database.get_checkpoints(plain)
+    assert database.task_status(task, cps) == database.checkpoint_status(cps)
+    database.delete_task(plain)
+
+    empty = database.create_task("Empty", checkpoints=[], due_date="2030-01-01")
+    assert database.task_status(database.get_task(empty), []) == config.STATUS_SCHEDULED
+    database.delete_task(empty)
+
+    in_days = lambda n: (date.today() + timedelta(days=n)).isoformat()
+    left = ui_helpers.days_left_text
+    assert left(None, False) == "" and left(in_days(5), True) == ""
+    assert left(in_days(12), False) == "12 days left"
+    assert left(in_days(1), False) == "1 day left"
+    assert left(in_days(0), False) == "due today"
+    assert left(in_days(-1), False) == "1 day overdue"
+    assert left(in_days(-3), False) == "3 days overdue"
+
+    text = ui_helpers.progress_text
+    assert text("Scheduled", 2, 5, in_days(12)) == "Scheduled  ·  2 of 5 completed  ·  12 days left"
+    assert text("Not started", 0, 0, None) == "Not started"
+    assert text("Finished", 5, 5, in_days(-2)) == "Finished  ·  5 of 5 completed"
+
+
+def test_reminders():
+    import reminders
+    from datetime import date, timedelta
+    today = date.today().isoformat()
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+
+    p = reminders.parse_reminder
+    assert p("") is None
+    assert p("2030-06-10 14:30") == "2030-06-10T14:30"
+    assert p("2030-06-10") == "2030-06-10T09:00"
+    assert p("2030-06-10", "07:15") == "2030-06-10T07:15"
+    assert p("today 8:05") == f"{today}T08:05"
+    assert p("+1  9:00") == f"{tomorrow}T09:00"
+    assert p("16:30") == f"{today}T16:30"
+    for wrong in ("2030-06-10 25:00", "tomorrow 9:00", "2030-06-10 9:00 x", "9"):
+        try:
+            p(wrong)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {wrong!r}")
+    assert reminders.format_time("9:05") == "09:05"
+    assert reminders.reminder_text("2030-06-10T14:30") == "2030-06-10 14:30"
+
+    a = database.create_task("Alpha", checkpoints=[], remind_at="2030-06-10T09:00")
+    draft = database.add_checkpoint(a, "Draft", remind_at="2030-06-10T08:00")
+    database.add_checkpoint(a, "Later", remind_at="2030-06-12T10:00")
+    done = database.add_checkpoint(a, "Done", remind_at="2030-06-01T10:00")
+    database.set_checkpoint_state(done, "done")
+    held = database.create_task("Held", checkpoints=[], remind_at="2030-06-01T09:00")
+    database.set_on_hold(held, True)
+
+    def keys(items):
+        return [(i["task_title"], i["checkpoint"], i["remind_at"]) for i in items]
+
+    assert database.due_reminders("2030-06-10T07:59") == []
+    due = database.due_reminders("2030-06-10T09:00")
+    assert keys(due) == [("Alpha", "Draft", "2030-06-10T08:00"),
+                         ("Alpha", None, "2030-06-10T09:00")], keys(due)
+    database.mark_reminded(due)
+    assert database.due_reminders("2030-06-11T00:00") == [], "each reminder goes off once"
+    assert keys(database.upcoming_reminders()) == [("Alpha", "Later", "2030-06-12T10:00")]
+
+    # A new time arms the reminder again, the same time doesn't
+    cp = next(c for c in database.get_checkpoints(a) if c["id"] == draft)
+    database.update_checkpoint(draft, cp["name"], cp["checkpoint_type"], None, None,
+                               "2030-06-10T08:00")
+    assert database.due_reminders("2030-06-11T00:00") == []
+    database.update_checkpoint(draft, cp["name"], cp["checkpoint_type"], None, None,
+                               "2030-06-11T08:00")
+    assert keys(database.due_reminders("2030-06-11T08:00")) == [("Alpha", "Draft", "2030-06-11T08:00")]
+    database.update_task(a, "Alpha", "", None, None, "2030-06-13T09:00")
+    assert database.get_task(a)["reminded"] == 0
+
+    # An unticked checkpoint whose time passed goes off then
+    database.set_checkpoint_state(done, "todo")
+    assert ("Alpha", "Done", "2030-06-01T10:00") in keys(database.due_reminders("2030-06-11T00:00"))
+
+    # Archive keeps reminders, duplicating doesn't copy them
+    copy_id = database.duplicate_task(a)
+    assert database.get_task(copy_id)["remind_at"] is None
+    assert all(c["remind_at"] is None for c in database.get_checkpoints(copy_id))
+    restored = archive.import_task_from_zip(archive.export_task_to_zip(a, "onhold"))
+    assert database.get_task(restored)["remind_at"] == "2030-06-13T09:00"
+    assert {c["name"]: c["remind_at"] for c in database.get_checkpoints(restored)}["Later"] == \
+        "2030-06-12T10:00"
+    for tid in (held, copy_id, restored):
+        database.delete_task(tid)
+
+
+def test_checkpoint_in_progress():
+    from datetime import date, timedelta
+    tid = database.create_task("States", checkpoints=[])
+    first = database.add_checkpoint(tid, "First")
+    database.add_checkpoint(tid, "Second")
+
+    def get(cid):
+        return next(c for c in database.get_checkpoints(tid) if c["id"] == cid)
+
+    def status():
+        return database.task_status(database.get_task(tid), database.get_checkpoints(tid))
+
+    assert database.checkpoint_state(get(first)) == database.STATE_TODO
+    assert status() == config.STATUS_NOT_STARTED
+
+    # The click cycle: not started -> in progress -> done -> not started
+    nxt = database.next_checkpoint_state
+    assert [nxt("todo"), nxt("doing"), nxt("done")] == ["doing", "done", "todo"]
+
+    database.set_checkpoint_state(first, database.STATE_DOING)
+    c = get(first)
+    assert database.checkpoint_state(c) == "doing" and c["started_at"] and not c["completed"]
+    started = c["started_at"]
+    assert status() == config.STATUS_IN_PROGRESS, "in progress beats Scheduled / Not started"
+    assert database.in_progress_count(database.get_checkpoints(tid)) == 1
+    assert database.checkpoint_progress(database.get_checkpoints(tid))[0] == 0, \
+        "in progress isn't completed"
+
+    database.set_checkpoint_state(first, database.STATE_DOING)
+    assert get(first)["started_at"] == started, "start of the work is kept"
+    database.set_checkpoint_state(first, database.STATE_DONE)
+    c = get(first)
+    assert c["completed"] and c["completed_at"] and not c["in_progress"]
+    assert c["started_at"] == started
+    database.set_checkpoint_state(first, database.STATE_TODO)
+    c = get(first)
+    assert (c["completed"], c["in_progress"], c["completed_at"], c["started_at"]) == \
+        (0, 0, None, None)
+
+    # Done without passing through "in progress"
+    database.set_checkpoint_state(first, "done")
+    assert get(first)["completed"] and get(first)["started_at"] is None
+    database.set_checkpoint_state(first, "todo")
+    assert database.checkpoint_state(get(first)) == "todo"
+
+    # An in-progress checkpoint is still waiting: it limits the task's due date
+    import task_window
+    database.set_checkpoint_state(first, database.STATE_DOING)
+    database.update_checkpoint(first, "First", "check", None, "2030-01-01")
+    assert task_window.latest_checkpoint_due(database.get_checkpoints(tid))["id"] == first
+
+    # Archive keeps the state
+    restored = archive.import_task_from_zip(archive.export_task_to_zip(tid, "onhold"))
+    c = database.get_checkpoints(restored)[0]
+    assert c["in_progress"] == 1 and c["started_at"]
+    database.delete_task(restored)
+
+    text = ui_helpers.progress_text
+    assert text("In progress", 1, 3, None, 1) == "In progress  ·  1 of 3 completed  ·  1 in progress"
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    assert ui_helpers.start_color(yesterday, False) == ui_helpers.COLORS["idle"]
+    assert ui_helpers.start_color(yesterday, True) == ui_helpers.COLORS["text_dim"]
+    assert ui_helpers.start_color(date.today().isoformat(), False) == ui_helpers.COLORS["text_dim"]
+
+
+def test_parse_date():
+    from datetime import date, timedelta
+    p = ui_helpers.parse_date
     assert p("") is None
     assert p("2026-02-28") == "2026-02-28"
     assert p("today") == date.today().isoformat()
@@ -338,6 +616,21 @@ def test_parse_due_date():
     assert ui_helpers.due_state(yesterday, finished=False) == "overdue"
     assert ui_helpers.due_state(yesterday, finished=True) is None
 
+    r = ui_helpers.parse_date_range
+    assert r("", "") == (None, None)
+    assert r("2030-01-01", "2030-01-01") == ("2030-01-01", "2030-01-01")
+    assert r("2030-01-01", "") == ("2030-01-01", None)
+    for start, due, message in (("2030-02-01", "2030-01-01", "after the due date"),
+                                ("x", "", "Start date"), ("", "x", "Due date")):
+        try:
+            r(start, due)
+        except ValueError as ex:
+            assert message in str(ex), str(ex)
+            continue
+        raise AssertionError(f"accepted {start!r}, {due!r}")
+    assert ui_helpers.start_text("2030-01-01", finished=False) == "start 2030-01-01"
+    assert ui_helpers.start_text("2030-01-01", finished=True) == ""
+
 
 def test_completed_at():
     tid = database.create_task("Dates")
@@ -348,9 +641,9 @@ def test_completed_at():
     def get(cid):
         return next(c for c in database.get_checkpoints(tid) if c["id"] == cid)
 
-    database.set_checkpoint_completed(check["id"], True)
+    database.set_checkpoint_state(check["id"], "done")
     assert get(check["id"])["completed_at"]
-    database.set_checkpoint_completed(check["id"], False)
+    database.set_checkpoint_state(check["id"], "todo")
     assert get(check["id"])["completed_at"] is None
 
     database.set_iteration_count(counter["id"], 1)
@@ -374,14 +667,14 @@ def test_templates():
     tid = database.create_task("From template", template_id=tpl)
     cps = {c["name"]: c for c in database.get_checkpoints(tid)}
     assert list(cps) == ["Draft", "Iterations", "Reviewed", "Sent"]
-    database.set_checkpoint_completed(cps["Draft"]["id"], True)
-    assert database.get_task_checkpoint_status(tid) == "Drafted"
-    database.set_checkpoint_completed(cps["Reviewed"]["id"], True)
-    assert database.get_task_checkpoint_status(tid) == "Reviewed"
+    database.set_checkpoint_state(cps["Draft"]["id"], "done")
+    assert _status(tid) == "Drafted"
+    database.set_checkpoint_state(cps["Reviewed"]["id"], "done")
+    assert _status(tid) == "Reviewed"
 
     # Changing the template does not change the existing task
     database.update_template_checkpoint(first["id"], "Draft", "check", "Something else")
-    assert database.get_task_checkpoint_status(tid) == "Reviewed"
+    assert _status(tid) == "Reviewed"
 
     # Default template: new tasks without template_id use it
     database.set_default_template(tpl)
@@ -423,7 +716,7 @@ def test_legacy_archive_status():
         ],
     }
     tid = archive.insert_task_data(data, on_hold=False)
-    assert database.get_task_checkpoint_status(tid) == "Started"
+    assert _status(tid) == "Started"
     database.delete_task(tid)
 
 
@@ -487,7 +780,8 @@ def test_auto_backup():
 
 
 def test_report():
-    tid = database.create_task("Report | pipe", "line one\nline two", due_date="2000-01-01")
+    tid = database.create_task("Report | pipe", "line one\nline two", due_date="2000-01-01",
+                               start_date="1999-12-01")
     held = database.create_task("Held")
     database.set_on_hold(held, True)
 
@@ -497,6 +791,7 @@ def test_report():
     assert "Held" not in [r["Title"] for r in report.collect_rows(include_on_hold=False)]
     row = next(r for r in rows if r["Title"] == "Report | pipe")
     assert row["Description"] == "line one line two" and row["Due date"] == "2000-01-01"
+    assert row["Start date"] == "1999-12-01"
 
     folder = os.path.dirname(database.DB_PATH)
     md, csv_path = os.path.join(folder, "r.md"), os.path.join(folder, "r.csv")
@@ -545,8 +840,11 @@ def test_old_schema_migration():
         database.init_db()   # a second start must not fail or change anything
         task = database.get_task(1)
         assert task["due_date"] is None and task["on_hold"] == 0
+        assert task["start_date"] is None
+        cp = database.get_checkpoints(1)[0]
+        assert cp["start_date"] is None and cp["due_date"] is None
         assert task["updated_at"] == "2025-03-01T10:00:00", "last activity from the note"
-        assert database.get_task_checkpoint_status(1) == "Started"
+        assert _status(1) == "Started"
         assert [t["name"] for t in database.get_templates()] == [config.DEFAULT_TEMPLATE_NAME]
         assert database.get_attachments(1) == []
     finally:
@@ -567,7 +865,9 @@ def main():
     tests = [test_crud, test_counters_are_optional, test_status_after_move_delete,
              test_archive_name_is_unique, test_archive_roundtrip, test_backup,
              test_restore_backup_merge, test_unique_path, test_migrate_legacy_data,
-             test_due_date_and_duplicate, test_parse_due_date, test_completed_at,
+             test_due_date_and_duplicate, test_empty_kanban_final_checkpoint,
+             test_extend_task_due_date, test_started_status_and_progress_text,
+             test_reminders, test_checkpoint_in_progress, test_parse_date, test_completed_at,
              test_templates, test_legacy_archive_status, test_search_notes,
              test_restore_attachment, test_auto_backup, test_report,
              test_old_schema_migration, test_settings,

@@ -11,6 +11,7 @@ SHARE="${XDG_DATA_HOME:-$HOME/.local/share}"
 BIN_DIR="$HOME/.local/bin"
 ICON_DIR="$SHARE/icons/hicolor/256x256/apps"
 APPS_DIR="$SHARE/applications"
+AUTOSTART_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/$ID.desktop"
 DATA_DIR="$SHARE/$APP"
 
 refresh_desktop() {
@@ -19,7 +20,7 @@ refresh_desktop() {
 }
 
 if [ "$1" = "--uninstall" ]; then
-    rm -f "$BIN_DIR/$ID" "$ICON_DIR/$ID.png" "$APPS_DIR/$ID.desktop"
+    rm -f "$BIN_DIR/$ID" "$ICON_DIR/$ID.png" "$APPS_DIR/$ID.desktop" "$AUTOSTART_FILE"
     refresh_desktop
     echo "$APP removed."
     if [ -d "$DATA_DIR" ]; then

@@ -2,12 +2,14 @@
 
 ## First runs on macOS and Linux
 
-The setup and build scripts for Apple Silicon and Linux haven't been run yet, and neither has drag and drop of files on those systems. Check:
+The setup and build scripts for Apple Silicon and Linux haven't been run yet, and neither have drag and drop of files, the tray icon or reminders on those systems. Check:
 
 - `setup_macos.sh`, `build_macos.sh` on an Apple Silicon Mac: the `.app` starts, has its icon, keeps data in `~/Library/Application Support/n-dashboard`;
 - `setup_lin.sh`, `build_lin.sh`, `install_lin.sh` (and `--uninstall`) on Linux: menu entry, icon, `StartupWMClass` matching the window;
 - dropping files and folders onto the Links and Attachments panels on both systems;
-- fonts and the look of both themes, since they were only checked on Windows.
+- fonts and the look of both themes, since they were only checked on Windows;
+- the tray icon on Linux: it shows up and its menu works (desktops without a tray, such as plain GNOME, need an extension), and "Start when I log in" starts the app hidden in the tray;
+- reminders on macOS, where there's no tray: they should go off while the window is open and right after the app starts.
 
 ## Bundle identifier for signing on macOS
 

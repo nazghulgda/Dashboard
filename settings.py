@@ -11,6 +11,10 @@ DEFAULTS = {
     "auto_backup_days": 7,     # 0 = no automatic backups
     "auto_backup_keep": 5,     # automatic backups kept; manual ones are never removed
     "idle_days":        14,    # highlight tasks without activity for so many days; 0 = off
+    "tray":             True,  # closing the window keeps the application in the system tray
+    "reminders":        True,  # reminders of tasks and checkpoints go off
+    "reminder_time":    "09:00", # used when a reminder is given only a date
+    "tray_hint_shown":  False, # the "still running in the tray" message was shown once
 }
 
 _cache = None

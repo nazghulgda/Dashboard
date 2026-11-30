@@ -12,6 +12,7 @@ if sys.stderr is None:
 
 import queue
 import threading
+import time
 import tkinter as tk
 from datetime import date, datetime
 from tkinter import ttk, messagebox, filedialog
@@ -22,12 +23,17 @@ import settings
 from database import (
     init_db, backup_db, verify_db, migrate_legacy_data,
     get_all_tasks, get_on_hold_tasks, get_checkpoints_by_task, search_notes,
-    create_task, set_on_hold, checkpoint_progress, checkpoint_status,
+    create_task, set_on_hold, checkpoint_progress, task_status, in_progress_count,
     get_templates, get_default_template_id,
 )
 from config import (APP_NAME, APP_TITLE, MAIN_WINDOW_SIZE, ARCHIVE_DIR,
                     DEFAULT_CHECKPOINT, DB_PATH, DB_CHECK_INTERVAL_MS, DATA_DIR,
-                    LEGACY_DATA_DIRS, ASSETS_DIR, INSTANCE_LOCK_PATH)
+                    LEGACY_DATA_DIRS, ASSETS_DIR, INSTANCE_LOCK_PATH, STATUS_NOT_STARTED,
+                    SHOW_REQUEST_PATH)
+from tray import TrayIcon, tray_available
+from reminders import now_minute, read_reminder_field, REMINDER_HINT
+from database import due_reminders, upcoming_reminders, mark_reminded
+from autostart import TRAY_ARG, refresh_autostart
 from archive import export_task_to_zip, import_task_from_zip, list_archive, remove_archived_task
 from backup import (create_backup, list_backups, delete_backup, restore_backup,
                     auto_backup_due, prune_auto_backups)
@@ -40,7 +46,9 @@ load_theme()
 from ui_helpers import (COLORS, FONT_BODY, FONT_SMALL, font, Dialog, make_button,
                         set_button_enabled, bind_hover, make_scroll_area,
                         widget_alive, open_path, remember_geometry, save_geometries,
-                        parse_due_date, due_text, due_color, DUE_DATE_HINT, make_root)
+                        parse_date_range, due_text, due_color, start_text, DATE_HINT,
+                        progress_text, start_color,
+                        make_root)
 from settings_window import SettingsDialog, TemplatesWindow
 
 FONT_TITLE   = font(20, "bold")
@@ -49,6 +57,7 @@ FONT_HEADING = font(12, "bold")
 SORT_OPTIONS = [
     ("Last activity",  "last_activity"),
     ("Due date",       "due_date"),
+    ("Start date",     "start_date"),
     ("Creation date",  "created_at"),
     ("Progress",       "progress"),
     ("Title A–Z",      "title"),
@@ -121,8 +130,16 @@ def _rebuild_window(win):
 
 
 class MainWindow:
-    def __init__(self, root: tk.Tk):
+    """start_hidden: start in the system tray without showing the window
+    (autostart at login); without a tray the window is shown anyway."""
+
+    REMINDER_CHECK_MS = 30_000
+    SHOW_REQUEST_MS   = 1000
+
+    def __init__(self, root: tk.Tk, start_hidden: bool = False):
         self.root = root
+        self._tray = None
+        self._reminder_window = None
         self.root.title(APP_TITLE)
         self.root.configure(bg=COLORS["bg"])
         self.root.minsize(860, 450)
@@ -157,7 +174,18 @@ class MainWindow:
         self._start_auto_refresh()
         self.root.after(DB_CHECK_INTERVAL_MS, self._check_db)
         self.root.after(5000, self._auto_backup_tick)
-        self.root.protocol("WM_DELETE_WINDOW", self._on_app_close)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
+
+        self._tray = TrayIcon(root, on_open=self.show_window,
+                              on_reminders=self._show_reminders_now, on_quit=self._on_app_close)
+        self._apply_tray_setting()
+        if start_hidden and self._tray.running:
+            self.root.withdraw()
+        else:
+            self.root.deiconify()
+        refresh_autostart()
+        self.root.after(2000, self._reminder_tick)
+        self.root.after(self.SHOW_REQUEST_MS, self._poll_show_request)
 
         if db_status == "restored":
             self.root.after(300, self._show_db_restored)
@@ -261,10 +289,12 @@ class MainWindow:
         return {
             "done":          done,
             "total":         total,
-            "status":        checkpoint_status(checkpoints),
+            "status":        task_status(task, checkpoints),
+            "doing":         in_progress_count(checkpoints),
             "last_activity": last_activity,
             "idle_days":     idle,
             "due_date":      task["due_date"],
+            "start_date":    task["start_date"],
             "today":         date.today().isoformat(),   # "due today" changes at midnight
             "note_hit":      "",
         }
@@ -297,6 +327,9 @@ class MainWindow:
         if sort_key == "due_date":
             # Nearest due date first, tasks without one at the end
             items.sort(key=lambda i: (i[0]["due_date"] is None, i[0]["due_date"] or ""))
+        elif sort_key == "start_date":
+            # Earliest start first, tasks without one at the end
+            items.sort(key=lambda i: (i[0]["start_date"] is None, i[0]["start_date"] or ""))
         elif sort_key == "last_activity":
             items.sort(key=lambda i: i[1]["last_activity"], reverse=True)
         elif sort_key == "created_at":
@@ -352,9 +385,9 @@ class MainWindow:
 
     @staticmethod
     def _status_color(state: dict) -> str:
-        if state["done"] == 0:
+        if state["status"] == STATUS_NOT_STARTED:
             return COLORS["status_not_started"]
-        if state["done"] == state["total"]:
+        if state["total"] and state["done"] == state["total"]:
             return COLORS["status_completed"]
         return COLORS["status_in_progress"]
 
@@ -388,6 +421,9 @@ class MainWindow:
         due_label = tk.Label(row1, text="", font=font(8, "bold"),
                              bg=COLORS["card"], fg=COLORS["text_dim"])
         due_label.pack(side="right", padx=(0, 12))
+        start_label = tk.Label(row1, text="", font=FONT_SMALL,
+                               bg=COLORS["card"], fg=COLORS["text_dim"])
+        start_label.pack(side="right", padx=(0, 8))
 
         if task["description"]:
             desc = task["description"]
@@ -454,6 +490,7 @@ class MainWindow:
             "status_label":   status_label,
             "activity_label": activity_label,
             "due_label":      due_label,
+            "start_label":    start_label,
             "note_label":     note_label,
             "progress_frame": progress_frame,
             "actions":        actions,
@@ -473,13 +510,17 @@ class MainWindow:
         else:
             card["progress_fill"].place_forget()
 
-        card["status_label"].config(text=state["status"])
+        card["status_label"].config(text=progress_text(
+            state["status"], state["done"], state["total"], state["due_date"], state["doing"]))
         card["activity_label"].config(
             text=self._activity_text(state),
             fg=COLORS["idle"] if state["idle_days"] else COLORS["text_dim"])
 
         due, finished = state["due_date"], self._is_finished(state)
         card["due_label"].config(text=due_text(due, finished), fg=due_color(due, finished))
+        card["start_label"].config(text=start_text(state["start_date"], finished),
+                                   fg=start_color(state["start_date"],
+                                                  state["done"] or state["doing"]))
 
         if state["note_hit"]:
             card["note_label"].config(text=state["note_hit"])
@@ -509,7 +550,8 @@ class MainWindow:
             r = dialog.result
             create_task(r["title"], r["description"],
                         checkpoints=None if r["template_id"] else [],
-                        due_date=r["due_date"], template_id=r["template_id"])
+                        due_date=r["due_date"], template_id=r["template_id"],
+                        start_date=r["start_date"], remind_at=r["remind_at"])
             self._load_tasks()
 
     def _open_task(self, task_id: int):
@@ -571,7 +613,8 @@ class MainWindow:
 
     def _open_settings(self):
         SettingsDialog(self.root, on_theme_change=self._apply_theme,
-                       on_templates=self._open_templates)
+                       on_templates=self._open_templates,
+                       on_tray_change=self._apply_tray_setting)
 
     def _open_templates(self):
         for win in self._aux_windows:
@@ -640,7 +683,9 @@ class MainWindow:
             del self._task_windows[tid]
         self._aux_windows = [w for w in self._aux_windows if widget_alive(w)]
 
-        self._refresh_tasks()
+        # Hidden in the tray nobody sees the list; it's refreshed when shown
+        if self.root.state() != "withdrawn":
+            self._refresh_tasks()
 
         # On Hold and Archive windows show changes made in other windows
         for win in self._aux_windows:
@@ -743,9 +788,106 @@ class MainWindow:
         for win in self._aux_windows:
             _rebuild_window(win)
 
+    # System tray
+
+    def _apply_tray_setting(self):
+        """Shows or removes the tray icon as set in Settings. Without the icon a hidden
+        window comes back, otherwise the application couldn't be reached anymore."""
+        if settings.get("tray") and tray_available():
+            self._tray.start()
+        else:
+            self._tray.stop()
+            if self.root.state() == "withdrawn":
+                self.show_window()
+
+    def _on_window_close(self):
+        """The close button of the main window: hides it in the tray when the tray is
+        used, otherwise closes the application. Other open windows stay open."""
+        if self._tray is not None and self._tray.running:
+            self._hide_to_tray()
+        else:
+            self._on_app_close()
+
+    def _hide_to_tray(self):
+        backup_db()
+        save_geometries()
+        self.root.withdraw()
+        if not settings.get("tray_hint_shown"):
+            settings.update(tray_hint_shown=True)
+            self._tray.notify(f"{APP_TITLE} keeps running in the system tray. "
+                              "Use Quit in the menu of its icon to close it.")
+
+    def show_window(self):
+        """Brings the main window back from the tray (or to the front)."""
+        if self.root.state() == "withdrawn":
+            self.root.deiconify()
+            self._refresh_tasks()
+        self.root.lift()
+        self.root.focus_force()
+        # Windows doesn't let a background program take the front without this
+        self.root.attributes("-topmost", True)
+        self.root.after(300, lambda: self.root.attributes("-topmost", False))
+
+    def _poll_show_request(self):
+        """A second start of the application asks this copy to show its window."""
+        self.root.after(self.SHOW_REQUEST_MS, self._poll_show_request)
+        if os.path.exists(SHOW_REQUEST_PATH):
+            try:
+                os.remove(SHOW_REQUEST_PATH)
+            except OSError:
+                pass
+            self.show_window()
+
+    # Reminders
+
+    def _reminder_tick(self):
+        """Shows reminders of tasks and checkpoints whose time has come, each one once.
+        Reminders which passed while the application was closed come at its start."""
+        self.root.after(self.REMINDER_CHECK_MS, self._reminder_tick)
+        if not settings.get("reminders"):
+            return
+        try:
+            items = due_reminders(now_minute())
+            if items:
+                mark_reminded(items)
+        except Exception:
+            return   # database not available now; tried again on the next tick
+        if not items:
+            return
+        # Reminders still on the screen stay in the list
+        if widget_alive(self._reminder_window):
+            shown = {(i["table"], i["id"]) for i in items}
+            items = [i for i in self._reminder_window.due
+                     if (i["table"], i["id"]) not in shown] + items
+        first = items[-1]
+        what = first["checkpoint"] or first["task_title"]
+        more = f" (+{len(items) - 1} more)" if len(items) > 1 else ""
+        self._tray.notify(f"Reminder: {what}{more}")
+        self._show_reminders(items)
+
+    def _show_reminders_now(self):
+        """"Reminders" in the tray menu: reminders still waiting, also when there are none."""
+        try:
+            upcoming = upcoming_reminders()
+        except Exception as ex:
+            messagebox.showerror("Reminders", f"The reminders could not be read:\n{ex}",
+                                 parent=self.root)
+            return
+        due = self._reminder_window.due if widget_alive(self._reminder_window) else []
+        self._show_reminders(due, upcoming)
+
+    def _show_reminders(self, due: list, upcoming: list = None):
+        from reminder_window import ReminderWindow
+        if widget_alive(self._reminder_window):
+            self._reminder_window.window.destroy()
+        self._reminder_window = ReminderWindow(self.root, due, open_task=self._open_task,
+                                               upcoming=upcoming)
+
     def _on_app_close(self):
         """Closing the application: unsaved notes are saved, the database is checked
         and saved as the last working copy."""
+        if self._tray is not None:
+            self._tray.stop()
         for tw in list(self._task_windows.values()):
             if widget_alive(tw):
                 try:
@@ -779,15 +921,22 @@ class NewTaskDialog(Dialog):
         self.add_label("Short Description (Optional)")
         self.desc_text = self.add_text(height=3)
 
+        self.add_label("Start date (optional)")
+        self.start_var = self.add_entry()
         self.add_label("Due date (optional)")
         self.due_var = self.add_entry()
-        self.add_hint(DUE_DATE_HINT)
+        self.add_hint(DATE_HINT)
+
+        self.add_label("Reminder (optional)")
+        self.remind_var = self.add_entry()
+        self.add_hint(REMINDER_HINT)
 
         # Templates (default first selected) and the empty kanban as the last choice
         self.add_label("Kanban")
         self._template_ids = [t["id"] for t in get_templates()] + [None]
         labels = [f"{t['name']}  ({t['checkpoint_count']} checkpoints)" for t in get_templates()]
-        labels.append(f"Empty kanban  (\"{DEFAULT_CHECKPOINT['name']}\" only)")
+        labels.append(f"Empty kanban  (\"{DEFAULT_CHECKPOINT['name']}\" comes with "
+                      "the first checkpoint)")
         self.template_box = ttk.Combobox(self.form, values=labels, state="readonly",
                                          font=FONT_BODY)
         self.template_box.pack(fill="x", ipady=3, pady=(2, 14))
@@ -802,13 +951,16 @@ class NewTaskDialog(Dialog):
         if not title:
             return
         try:
-            due_date = parse_due_date(self.due_var.get())
-        except ValueError:
-            self.show_error("Due date: use YYYY-MM-DD, \"today\" or +N days.")
+            start_date, due_date = parse_date_range(self.start_var.get(), self.due_var.get())
+            remind_at = read_reminder_field(self.remind_var.get())
+        except ValueError as ex:
+            self.show_error(str(ex))
             return
         self.result = {
             "title":        title,
             "description":  self.desc_text.get("1.0", "end").strip(),
+            "remind_at":    remind_at,
+            "start_date":   start_date,
             "due_date":     due_date,
             "template_id":  self._template_ids[self.template_box.current()],
         }
@@ -1392,6 +1544,25 @@ def _acquire_instance_lock():
         return None
 
 
+def _ask_running_copy_to_show() -> bool:
+    """Asks the running copy (maybe hidden in the tray) to show its window.
+    Returns True when it took the request within a few seconds."""
+    try:
+        with open(SHOW_REQUEST_PATH, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        return False
+    for _ in range(30):
+        time.sleep(0.1)
+        if not os.path.exists(SHOW_REQUEST_PATH):
+            return True
+    try:
+        os.remove(SHOW_REQUEST_PATH)
+    except OSError:
+        pass
+    return False
+
+
 # Run Application
 
 def main():
@@ -1408,10 +1579,17 @@ def main():
     root = make_root(APP_NAME)
     _set_app_icon(root)
 
+    start_hidden = TRAY_ARG in sys.argv[1:]
+    if start_hidden:
+        root.withdraw()   # MainWindow shows it when there is no tray
+
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     instance_lock = _acquire_instance_lock()
     if instance_lock is None:
         root.withdraw()
+        if start_hidden or _ask_running_copy_to_show():
+            root.destroy()
+            return
         messagebox.showerror(
             APP_TITLE,
             f"{APP_TITLE} is already running.\n\n"
@@ -1444,7 +1622,13 @@ def main():
         settings.reload()   # settings.json of the previous version
         load_theme()
 
-    MainWindow(root)   # keeps itself alive through its Tk callbacks
+    # A request left by a start while this copy wasn't running is out of date
+    try:
+        os.remove(SHOW_REQUEST_PATH)
+    except OSError:
+        pass
+
+    MainWindow(root, start_hidden)   # keeps itself alive through its Tk callbacks
     if migrated:
         root.after(400, lambda: messagebox.showinfo(
             "Data Moved",

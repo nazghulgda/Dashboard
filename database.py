@@ -7,7 +7,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from config import (DB_PATH, ATTACHMENTS_DIR, DEFAULT_TEMPLATE, DEFAULT_TEMPLATE_NAME,
-                    DEFAULT_CHECKPOINT, STATUS_NOT_STARTED, STATUS_IN_PROGRESS,
+                    DEFAULT_CHECKPOINT, STATUS_NOT_STARTED, STATUS_SCHEDULED, STATUS_IN_PROGRESS,
                     STATUS_FINISHED, DB_BACKUP_DAILY_COPIES)
 
 # Attachment paths are stored relative to the data folder
@@ -46,6 +46,10 @@ def init_db():
                 description TEXT    DEFAULT '',
                 on_hold     INTEGER NOT NULL DEFAULT 0,
                 on_hold_at  TEXT,
+                start_date  TEXT,
+                due_date    TEXT,
+                remind_at   TEXT,
+                reminded    INTEGER NOT NULL DEFAULT 0,
                 created_at  TEXT    NOT NULL,
                 updated_at  TEXT    NOT NULL
             );
@@ -61,7 +65,14 @@ def init_db():
                 template_order  INTEGER,
                 status_group    TEXT,
                 group_order     INTEGER,
-                completed_at    TEXT
+                completed_at    TEXT,
+                start_date      TEXT,
+                due_date        TEXT,
+                is_final        INTEGER NOT NULL DEFAULT 0,
+                remind_at       TEXT,
+                reminded        INTEGER NOT NULL DEFAULT 0,
+                in_progress     INTEGER NOT NULL DEFAULT 0,
+                started_at      TEXT
             );
 
             CREATE TABLE IF NOT EXISTS task_notes (
@@ -132,6 +143,16 @@ def init_db():
                 [(name, group_order, order)
                  for order, (name, group_order) in _LEGACY_STATUS_BY_ORDER.items()]
             )
+        for col in ("start_date", "due_date"):
+            if col not in cp_cols:
+                conn.execute(f"ALTER TABLE task_checkpoints ADD COLUMN {col} TEXT")
+        if "is_final" not in cp_cols:
+            conn.execute("ALTER TABLE task_checkpoints ADD COLUMN is_final INTEGER NOT NULL DEFAULT 0")
+        _add_reminder_columns(conn, "task_checkpoints", cp_cols)
+        if "in_progress" not in cp_cols:
+            conn.execute("ALTER TABLE task_checkpoints ADD COLUMN in_progress INTEGER NOT NULL DEFAULT 0")
+        if "started_at" not in cp_cols:
+            conn.execute("ALTER TABLE task_checkpoints ADD COLUMN started_at TEXT")
 
         tasks_cols = [r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()]
         if "on_hold" not in tasks_cols:
@@ -140,6 +161,9 @@ def init_db():
             conn.execute("ALTER TABLE tasks ADD COLUMN on_hold_at TEXT")
         if "due_date" not in tasks_cols:
             conn.execute("ALTER TABLE tasks ADD COLUMN due_date TEXT")
+        if "start_date" not in tasks_cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN start_date TEXT")
+        _add_reminder_columns(conn, "tasks", tasks_cols)
 
         # Default template on the first start
         if conn.execute("SELECT COUNT(*) FROM kanban_templates").fetchone()[0] == 0:
@@ -153,6 +177,14 @@ def init_db():
             WHERE (SELECT MAX(n.updated_at) FROM task_notes n WHERE n.task_id = tasks.id)
                   > updated_at
         """)
+
+
+def _add_reminder_columns(conn, table: str, cols: list):
+    """remind_at: 'YYYY-MM-DDTHH:MM' or NULL; reminded: 1 after the reminder was shown."""
+    if "remind_at" not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN remind_at TEXT")
+    if "reminded" not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN reminded INTEGER NOT NULL DEFAULT 0")
 
 
 # Fixed template of versions before 0.7, used to give statuses to their tasks and
@@ -379,12 +411,15 @@ def unique_path(path: str) -> str:
 # Tasks
 
 def create_task(title: str, description: str = "", checkpoints: list = None,
-                due_date: str = None, template_id: int = None) -> int:
+                due_date: str = None, template_id: int = None,
+                start_date: str = None, remind_at: str = None) -> int:
     """Creates new task.
     checkpoints=None  -> checkpoints of the template template_id (None = default template)
-    checkpoints=[]    -> empty kanban (config.DEFAULT_CHECKPOINT only)
+    checkpoints=[]    -> empty kanban: no checkpoints; the first one added brings the
+                         final checkpoint (config.DEFAULT_CHECKPOINT), see add_checkpoint
     checkpoints=[...] -> given list of {name, type, status} (format of config.DEFAULT_TEMPLATE)
-    due_date: 'YYYY-MM-DD' or None
+    start_date, due_date: 'YYYY-MM-DD' or None
+    remind_at: 'YYYY-MM-DDTHH:MM' or None
     """
     now = datetime.now().isoformat()
     with get_connection() as conn:
@@ -395,12 +430,12 @@ def create_task(title: str, description: str = "", checkpoints: list = None,
                 ).fetchone()
                 template_id = row[0] if row else None
             checkpoints = _template_rows(conn, template_id) if template_id else []
-        checkpoints = checkpoints or [DEFAULT_CHECKPOINT]
 
         cur = conn.execute(
-            """INSERT INTO tasks (title, description, due_date, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?)""",
-            (title, description, due_date, now, now)
+            """INSERT INTO tasks (title, description, start_date, due_date, remind_at,
+                                  created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (title, description, start_date, due_date, remind_at, now, now)
         )
         task_id = cur.lastrowid
         _insert_task_checkpoints(conn, task_id, checkpoints)
@@ -433,8 +468,8 @@ def _group_orders(statuses) -> dict:
 
 
 def duplicate_task(task_id: int) -> int | None:
-    """Creates a copy of the task: title with " (copy)", description, due date,
-    checkpoints (not completed, statuses kept) and links. Notes and attachments
+    """Creates a copy of the task: title with " (copy)", description, start and due dates,
+    checkpoints (not completed, statuses and dates kept) and links. Notes and attachments
     belong to the work done, so they are not copied. Returns id of the new task."""
     task = get_task(task_id)
     if not task:
@@ -442,17 +477,18 @@ def duplicate_task(task_id: int) -> int | None:
     now = datetime.now().isoformat()
     with get_connection() as conn:
         cur = conn.execute(
-            """INSERT INTO tasks (title, description, due_date, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?)""",
-            (f"{task['title']} (copy)", task["description"], task["due_date"], now, now)
+            """INSERT INTO tasks (title, description, start_date, due_date, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (f"{task['title']} (copy)", task["description"], task["start_date"],
+             task["due_date"], now, now)
         )
         new_id = cur.lastrowid
         conn.execute(
             """INSERT INTO task_checkpoints
                (task_id, checkpoint_order, name, checkpoint_type, completed, iteration_count,
-                template_order, status_group, group_order)
+                template_order, status_group, group_order, start_date, due_date, is_final)
                SELECT ?, checkpoint_order, name, checkpoint_type, 0, 0,
-                      template_order, status_group, group_order
+                      template_order, status_group, group_order, start_date, due_date, is_final
                FROM task_checkpoints WHERE task_id = ? ORDER BY checkpoint_order""",
             (new_id, task_id)
         )
@@ -488,14 +524,34 @@ def get_task(task_id: int) -> dict | None:
     return dict(row) if row else None
 
 
-def update_task(task_id: int, title: str, description: str, due_date: str = None):
-    """Updates title, description and due date ('YYYY-MM-DD' or None = no due date)."""
+def extend_task_due_date(task_id: int, due_date: str) -> str | None:
+    """Moves the due date of the task to due_date when the task has a due date and
+    due_date is later. Returns the old due date when it was moved, otherwise None."""
+    if not due_date:
+        return None
+    with get_connection() as conn:
+        row = conn.execute("SELECT due_date FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if not row or not row[0] or row[0] >= due_date:
+            return None
+        conn.execute("UPDATE tasks SET due_date = ?, updated_at = ? WHERE id = ?",
+                     (due_date, datetime.now().isoformat(), task_id))
+    return row[0]
+
+
+# A reminder set to another time goes off again
+_RESET_REMINDED = "reminded = CASE WHEN remind_at IS ? THEN reminded ELSE 0 END"
+
+
+def update_task(task_id: int, title: str, description: str, due_date: str = None,
+                start_date: str = None, remind_at: str = None):
+    """Updates title, description, due date and start date ('YYYY-MM-DD' or None = no
+    date) and the reminder ('YYYY-MM-DDTHH:MM' or None). All of them are always written."""
     now = datetime.now().isoformat()
     with get_connection() as conn:
         conn.execute(
-            "UPDATE tasks SET title = ?, description = ?, due_date = ?, updated_at = ? "
-            "WHERE id = ?",
-            (title, description, due_date, now, task_id)
+            f"UPDATE tasks SET title = ?, description = ?, start_date = ?, due_date = ?, "
+            f"{_RESET_REMINDED}, remind_at = ?, updated_at = ? WHERE id = ?",
+            (title, description, start_date, due_date, remind_at, remind_at, now, task_id)
         )
 
 
@@ -540,15 +596,43 @@ def get_checkpoints_by_task(on_hold: bool = False) -> dict:
     return result
 
 
-def set_checkpoint_completed(checkpoint_id: int, completed: bool):
-    """Sets state of checkbox of checkpoint and updates updated_at of task."""
+# States of a checkbox checkpoint; clicking the checkbox goes through them in this order
+STATE_TODO, STATE_DOING, STATE_DONE = "todo", "doing", "done"
+CHECKPOINT_STATES = (STATE_TODO, STATE_DOING, STATE_DONE)
+
+
+def checkpoint_state(checkpoint: dict) -> str:
+    if checkpoint.get("completed"):
+        return STATE_DONE
+    return STATE_DOING if checkpoint.get("in_progress") else STATE_TODO
+
+
+def next_checkpoint_state(state: str) -> str:
+    """not started -> in progress -> done -> not started"""
+    return CHECKPOINT_STATES[(CHECKPOINT_STATES.index(state) + 1) % len(CHECKPOINT_STATES)]
+
+
+def set_checkpoint_state(checkpoint_id: int, state: str):
+    """Sets the state of a checkbox checkpoint and updates updated_at of the task.
+      todo:  not started; completion and start dates are cleared
+      doing: in progress; started_at = now unless it was started already
+      done:  completed_at = now; started_at stays (None when it was never in progress)"""
+    now = datetime.now().isoformat()
+    sql = {
+        STATE_TODO:  "completed = 0, completed_at = NULL, in_progress = 0, started_at = NULL",
+        STATE_DOING: "completed = 0, completed_at = NULL, in_progress = 1, "
+                     "started_at = COALESCE(started_at, :now)",
+        STATE_DONE:  "completed = 1, completed_at = :now, in_progress = 0",
+    }[state]
     with get_connection() as conn:
-        conn.execute(
-            "UPDATE task_checkpoints SET completed = ?, completed_at = ? WHERE id = ?",
-            (1 if completed else 0, datetime.now().isoformat() if completed else None,
-             checkpoint_id)
-        )
+        conn.execute(f"UPDATE task_checkpoints SET {sql} WHERE id = :id",
+                     {"now": now, "id": checkpoint_id})
         _touch_task_of_checkpoint(conn, checkpoint_id)
+
+
+def in_progress_count(checkpoints: list) -> int:
+    """Checkpoints which are in progress (started, not completed)."""
+    return sum(1 for c in checkpoints if checkpoint_state(c) == STATE_DOING)
 
 
 def set_iteration_count(checkpoint_id: int, count: int):
@@ -599,9 +683,66 @@ def get_task_progress(task_id: int) -> tuple[int, int]:
     return checkpoint_progress(get_checkpoints(task_id))
 
 
-def get_task_checkpoint_status(task_id: int) -> str:
-    """Status of the task, see checkpoint_status."""
-    return checkpoint_status(get_checkpoints(task_id))
+def task_status(task: dict, checkpoints: list) -> str:
+    """Status of the task shown to the user: checkpoint_status, except that a task with
+    nothing completed is STATUS_IN_PROGRESS when a checkpoint is in progress, or else
+    STATUS_SCHEDULED as soon as it or any checkpoint has a start or due date."""
+    status = checkpoint_status(checkpoints)
+    if status == STATUS_NOT_STARTED and in_progress_count(checkpoints):
+        return STATUS_IN_PROGRESS
+    if status == STATUS_NOT_STARTED and any(
+            item.get(key) for item in [task, *checkpoints] for key in ("start_date", "due_date")):
+        return STATUS_SCHEDULED
+    return status
+
+
+def due_reminders(now: str) -> list[dict]:
+    """Reminders which should go off at now ('YYYY-MM-DDTHH:MM'): their time has come
+    and they weren't shown yet. Left out: tasks on hold, finished tasks and completed
+    checkpoints. Each one is {table, id, task_id, task_title, checkpoint (name or None),
+    remind_at, due_date}, sorted by time."""
+    return [r for r in _pending_reminders() if r["remind_at"] <= now]
+
+
+def upcoming_reminders() -> list[dict]:
+    """All reminders which weren't shown yet (format of due_reminders), sorted by time."""
+    return _pending_reminders()
+
+
+def _pending_reminders() -> list[dict]:
+    items = []
+    with get_connection() as conn:
+        tasks = {r["id"]: dict(r) for r in conn.execute(
+            "SELECT id, title, remind_at, reminded, due_date FROM tasks WHERE on_hold = 0")}
+        by_task = {}
+        for r in conn.execute(
+                """SELECT c.* FROM task_checkpoints c JOIN tasks t ON t.id = c.task_id
+                   WHERE t.on_hold = 0 ORDER BY c.task_id, c.checkpoint_order"""):
+            by_task.setdefault(r["task_id"], []).append(dict(r))
+    for task_id, task in tasks.items():
+        checkpoints = by_task.get(task_id, [])
+        done, total = checkpoint_progress(checkpoints)
+        if total and done == total:
+            continue
+        if task["remind_at"] and not task["reminded"]:
+            items.append({"table": "tasks", "id": task_id, "task_id": task_id,
+                          "task_title": task["title"], "checkpoint": None,
+                          "remind_at": task["remind_at"], "due_date": task["due_date"]})
+        for c in checkpoints:
+            if c["remind_at"] and not c["reminded"] and not c["completed"]:
+                items.append({"table": "task_checkpoints", "id": c["id"], "task_id": task_id,
+                              "task_title": task["title"], "checkpoint": c["name"],
+                              "remind_at": c["remind_at"], "due_date": c["due_date"]})
+    items.sort(key=lambda i: (i["remind_at"], i["task_title"].lower(), i["checkpoint"] or ""))
+    return items
+
+
+def mark_reminded(items: list[dict]):
+    """The reminders were shown: they don't go off again until their time is changed."""
+    with get_connection() as conn:
+        for table in ("tasks", "task_checkpoints"):
+            ids = [(i["id"],) for i in items if i["table"] == table]
+            conn.executemany(f"UPDATE {table} SET reminded = 1 WHERE id = ?", ids)
 
 
 def checkpoint_status(checkpoints: list) -> str:
@@ -638,26 +779,61 @@ def checkpoint_status(checkpoints: list) -> str:
     return current_status
 
 
-def add_checkpoint(task_id: int, name: str, checkpoint_type: str = "check") -> int:
-    """Adds a new checkpoint at the end of the kanban list of the task."""
+def add_checkpoint(task_id: int, name: str, checkpoint_type: str = "check",
+                   start_date: str = None, due_date: str = None,
+                   remind_at: str = None) -> int:
+    """Adds a new checkpoint at the end of the kanban list of the task, before the
+    final checkpoint if the task has one. The first checkpoint of an empty kanban
+    brings the final checkpoint (config.DEFAULT_CHECKPOINT) right after it.
+    start_date, due_date: 'YYYY-MM-DD' or None; remind_at: 'YYYY-MM-DDTHH:MM' or None."""
     with get_connection() as conn:
-        max_order = conn.execute(
-            "SELECT COALESCE(MAX(checkpoint_order), 0) FROM task_checkpoints WHERE task_id = ?",
+        count, max_order = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(checkpoint_order), 0) FROM task_checkpoints "
+            "WHERE task_id = ?", (task_id,)
+        ).fetchone()
+        final = conn.execute(
+            "SELECT id, checkpoint_order FROM task_checkpoints WHERE task_id = ? AND is_final = 1",
             (task_id,)
-        ).fetchone()[0]
+        ).fetchone()
+        if final:
+            order = final[1]
+            conn.execute("UPDATE task_checkpoints SET checkpoint_order = ? WHERE id = ?",
+                         (max_order + 1, final[0]))
+        else:
+            order = max_order + 1
         cur = conn.execute(
             """INSERT INTO task_checkpoints
-               (task_id, checkpoint_order, name, checkpoint_type, completed, iteration_count)
-               VALUES (?, ?, ?, ?, 0, 0)""",
-            (task_id, max_order + 1, name, checkpoint_type)
+               (task_id, checkpoint_order, name, checkpoint_type, completed, iteration_count,
+                start_date, due_date, remind_at)
+               VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?)""",
+            (task_id, order, name, checkpoint_type, start_date, due_date, remind_at)
         )
+        if count == 0:
+            conn.execute(
+                """INSERT INTO task_checkpoints
+                   (task_id, checkpoint_order, name, checkpoint_type, completed,
+                    iteration_count, is_final)
+                   VALUES (?, ?, ?, ?, 0, 0, 1)""",
+                (task_id, order + 1, DEFAULT_CHECKPOINT["name"],
+                 DEFAULT_CHECKPOINT.get("type", "check"))
+            )
         _touch_task(conn, task_id)
     return cur.lastrowid
 
 
+def can_delete_checkpoint(checkpoint: dict, checkpoints: list) -> bool:
+    """The final checkpoint can not be deleted, and neither can the last checkpoint
+    of a task without a final one (a task without checkpoints could never be finished).
+    Deleting the last checkpoint before the final one empties the kanban."""
+    if checkpoint.get("is_final"):
+        return False
+    return len(checkpoints) > 1 or any(c.get("is_final") for c in checkpoints)
+
+
 def delete_checkpoint(checkpoint_id: int) -> bool:
-    """Deletes a checkpoint and renumbers the remaining checkpoints of the task.
-    The last checkpoint of a task can not be deleted. Returns True if deleted."""
+    """Deletes a checkpoint and renumbers the remaining checkpoints of the task
+    (see can_delete_checkpoint). When only the final checkpoint would be left, it is
+    deleted as well and the kanban is empty again. Returns True if deleted."""
     with get_connection() as conn:
         row = conn.execute(
             "SELECT task_id, checkpoint_order FROM task_checkpoints WHERE id = ?", (checkpoint_id,)
@@ -665,11 +841,16 @@ def delete_checkpoint(checkpoint_id: int) -> bool:
         if not row:
             return False
         task_id, deleted_order = row[0], row[1]
-        count = conn.execute(
-            "SELECT COUNT(*) FROM task_checkpoints WHERE task_id = ?", (task_id,)
-        ).fetchone()[0]
-        if count <= 1:
+        checkpoints = [dict(r) for r in conn.execute(
+            "SELECT id, is_final FROM task_checkpoints WHERE task_id = ?", (task_id,))]
+        checkpoint = next(c for c in checkpoints if c["id"] == checkpoint_id)
+        if not can_delete_checkpoint(checkpoint, checkpoints):
             return False
+        if len(checkpoints) == 2 and any(c["is_final"] for c in checkpoints):
+            # Only the final checkpoint would be left: the kanban becomes empty
+            conn.execute("DELETE FROM task_checkpoints WHERE task_id = ?", (task_id,))
+            _touch_task(conn, task_id)
+            return True
         conn.execute("DELETE FROM task_checkpoints WHERE id = ?", (checkpoint_id,))
         # Shift down all checkpoints above the deleted one
         conn.execute(
@@ -681,33 +862,40 @@ def delete_checkpoint(checkpoint_id: int) -> bool:
     return True
 
 
-def update_checkpoint(checkpoint_id: int, name: str, checkpoint_type: str):
-    """Updates name and type of a checkpoint."""
+def update_checkpoint(checkpoint_id: int, name: str, checkpoint_type: str,
+                      start_date: str = None, due_date: str = None, remind_at: str = None):
+    """Updates name, type, dates ('YYYY-MM-DD' or None = no date) and the reminder
+    ('YYYY-MM-DDTHH:MM' or None) of a checkpoint. Dates and the reminder are always
+    written. The final checkpoint keeps its type (a checkbox)."""
     with get_connection() as conn:
         conn.execute(
-            "UPDATE task_checkpoints SET name = ?, checkpoint_type = ? WHERE id = ?",
-            (name, checkpoint_type, checkpoint_id)
+            f"UPDATE task_checkpoints SET name = ?, "
+            f"checkpoint_type = CASE WHEN is_final = 1 THEN checkpoint_type ELSE ? END, "
+            f"start_date = ?, due_date = ?, {_RESET_REMINDED}, remind_at = ? WHERE id = ?",
+            (name, checkpoint_type, start_date, due_date, remind_at, remind_at, checkpoint_id)
         )
         _touch_task_of_checkpoint(conn, checkpoint_id)
 
 
 def move_checkpoint(task_id: int, checkpoint_id: int, direction: str):
-    """Moves a checkpoint up ('up') or down ('down') by swapping checkpoint_order with its neighbour."""
+    """Moves a checkpoint up ('up') or down ('down') by swapping checkpoint_order with its
+    neighbour. The final checkpoint always stays at the end of the list."""
     with get_connection() as conn:
         current = conn.execute(
-            "SELECT checkpoint_order FROM task_checkpoints WHERE id = ?", (checkpoint_id,)
+            "SELECT checkpoint_order, is_final FROM task_checkpoints WHERE id = ?",
+            (checkpoint_id,)
         ).fetchone()
-        if not current:
+        if not current or current[1]:
             return
         current_order = current[0]
         target_order = current_order - 1 if direction == "up" else current_order + 1
 
         neighbor = conn.execute(
-            "SELECT id FROM task_checkpoints WHERE task_id = ? AND checkpoint_order = ?",
+            "SELECT id, is_final FROM task_checkpoints WHERE task_id = ? AND checkpoint_order = ?",
             (task_id, target_order)
         ).fetchone()
-        if not neighbor:
-            return  # already at the edge of the list
+        if not neighbor or neighbor[1]:
+            return  # already at the edge of the list, or right before the final checkpoint
 
         conn.execute(
             "UPDATE task_checkpoints SET checkpoint_order = ? WHERE id = ?",

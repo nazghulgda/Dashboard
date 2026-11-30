@@ -74,7 +74,9 @@ def export_task_to_zip(task_id: int, source: str) -> str:
         f"ID:            {task['id']}",
         f"Description:   {task['description'] or '(none)'}",
         f"Created:       {task['created_at'][:16].replace('T', ' ')}",
+        f"Start date:    {task.get('start_date') or '(none)'}",
         f"Due date:      {task.get('due_date') or '(none)'}",
+        f"Reminder:      {(task.get('remind_at') or '(none)').replace('T', ' ')}",
         f"Archived:      {datetime.now().strftime('%Y-%m-%d %H:%M')}",
         f"Source:        {'On Hold' if source == 'onhold' else 'Active (finished)'}",
         f"Progress:      {done_count}/{total_count} checkpoints",
@@ -86,9 +88,13 @@ def export_task_to_zip(task_id: int, source: str) -> str:
         if c["checkpoint_type"] == "counter":
             status = f"x{c['iteration_count']}" if c["iteration_count"] > 0 else "[ ]"
         else:
-            status = "[x]" if c["completed"] else "[ ]"
+            status = "[x]" if c["completed"] else ("[~]" if c.get("in_progress") else "[ ]")
         when = f"  ({c['completed_at'][:10]})" if c.get("completed_at") else ""
-        readme_lines.append(f"  {status}  {c['checkpoint_order']:2}. {c['name']}{when}")
+        planned = ", ".join(f"{label} {c[key]}" for label, key in
+                            (("start", "start_date"), ("due", "due_date")) if c.get(key))
+        planned = f"  [{planned}]" if planned else ""
+        readme_lines.append(
+            f"  {status}  {c['checkpoint_order']:2}. {c['name']}{when}{planned}")
 
     if notes:
         readme_lines += ["", "NOTES:", "-" * 40]
@@ -213,12 +219,16 @@ def insert_task_data(data: dict, on_hold: bool, open_attachment=None) -> int:
     with get_connection() as conn:
         cur = conn.execute(
             """INSERT INTO tasks
-               (title, description, due_date, on_hold, on_hold_at, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+               (title, description, start_date, due_date, remind_at, reminded,
+                on_hold, on_hold_at, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 task["title"],
                 task.get("description", ""),
+                task.get("start_date"),
                 task.get("due_date"),
+                task.get("remind_at"),
+                task.get("reminded", 0),
                 1 if on_hold else 0,
                 task.get("on_hold_at") if on_hold else None,
                 task["created_at"],
@@ -237,8 +247,10 @@ def insert_task_data(data: dict, on_hold: bool, open_attachment=None) -> int:
             conn.execute(
                 """INSERT INTO task_checkpoints
                    (task_id, checkpoint_order, name, checkpoint_type, completed, iteration_count,
-                    template_order, status_group, group_order, completed_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    template_order, status_group, group_order, completed_at,
+                    start_date, due_date, is_final, remind_at, reminded,
+                    in_progress, started_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     new_task_id,
                     c["checkpoint_order"] if "checkpoint_order" in c else c["stage_order"],
@@ -250,6 +262,13 @@ def insert_task_data(data: dict, on_hold: bool, open_attachment=None) -> int:
                     status_group,
                     group_order,
                     c.get("completed_at"),
+                    c.get("start_date"),
+                    c.get("due_date"),
+                    c.get("is_final", 0),
+                    c.get("remind_at"),
+                    c.get("reminded", 0),
+                    c.get("in_progress", 0),
+                    c.get("started_at"),
                 )
             )
 
